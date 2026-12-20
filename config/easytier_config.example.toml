@@ -1,0 +1,20 @@
+# EasyTier P2P Mesh Template for Hikawa MediaHub
+hostname = "hikawa-mediahub-pc"
+ipv4 = "10.126.126.1"
+dhcp = false
+listeners = [
+    "tcp://0.0.0.0:11010",
+    "udp://0.0.0.0:11010",
+    "wg://0.0.0.0:11011",
+]
+
+[network_identity]
+network_name = "hikawa-mediahub-change-me"
+network_secret = "CHANGE_ME_TO_A_32_CHAR_RANDOM_SECRET"
+
+[[peer]]
+uri = "tcp://your-public-or-selfhosted-peer:11010"
+
+[flags]
+enable_encryption = true
+latency_first = true

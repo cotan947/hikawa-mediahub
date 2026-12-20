@@ -1,0 +1,11 @@
+{
+  "app_name": "Hikawa MediaHub",
+  "host": "0.0.0.0",
+  "port": 8765,
+  "shoot_root": "",
+  "default_shoot_folder": "",
+  "private_roots": [],
+  "p2p_virtual_ip": "",
+  "smb_mounts": [],
+  "known_device_folders": {}
+}

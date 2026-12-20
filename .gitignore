@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+config.json
+credentials.json
+easytier_config.toml
+bookmarks.json
+cache/
+data/
+thumbs/
+previews/
+.DS_Store
+Thumbs.db

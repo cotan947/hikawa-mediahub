@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import mimetypes
+import os
 import re
 import shutil
 import socket
@@ -28,14 +29,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
-from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import qrcode
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
+from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image, ImageOps
@@ -49,10 +50,18 @@ from config_manager import (
     normalize_win_path,
     save_config,
 )
-from smb_manager import (
-    detect_mapped_smb_drives,
-    mount_smb_share,
-    scan_lan_smb_hosts,
+from fs_manager import (
+    create_folder as fs_create_folder,
+    create_text_file as fs_create_text_file,
+    delete_entries as fs_delete_entries,
+    find_owning_root as fs_find_owning_root,
+    invalidate_disk_subdir_cache,
+    list_disk_subdirs,
+    rename_entry as fs_rename_entry,
+    restore_trash_entry as fs_restore_trash_entry,
+    save_uploaded_stream as fs_save_uploaded_stream,
+    stat_entry as fs_stat_entry,
+    transfer_entries as fs_transfer_entries,
 )
 from media_tag_engine import (
     DB_PATH,
@@ -65,8 +74,27 @@ from media_tag_engine import (
     scan_directory,
     write_xmp_sidecar,
 )
+from perf_engine import (
+    ASSET_META_CACHE,
+    FOLDER_TREE,
+    LRUCache,
+    POOL,
+    PREVIEW_LOCK_POOL,
+    RESPONSE_CACHE,
+    build_fts_match_query,
+    bump_cache_epoch,
+    ensure_v11_db_optimizations,
+    get_cache_epoch,
+    is_fts_ready,
+    make_cached_json_response,
+)
+from smb_manager import (
+    detect_mapped_smb_drives,
+    mount_smb_share,
+    scan_lan_smb_hosts,
+)
 
-app = FastAPI(title="Hikawa MediaHub", version="1.0.0")
+app = FastAPI(title="Hikawa MediaHub", version="1.1.0")
 app.add_middleware(GZipMiddleware, minimum_size=500)
 
 APP_CFG = load_config()
@@ -101,133 +129,104 @@ init_db().close()
 
 
 def get_conn() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(DB_PATH), timeout=20.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA cache_size=-131072")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    conn.execute("PRAGMA mmap_size=536870912")
-    return conn
+    """Return persistent thread-local pooled SQLite connection (hot 128MB page cache)."""
+    return POOL.get_conn(DB_PATH)
 
 
 def sync_space_triggers_and_rows(existing_conn: Optional[sqlite3.Connection] = None) -> None:
     """Dynamically synchronize SQLite space classification and triggers from configured shoot_root."""
     conn = existing_conn or get_conn()
-    try:
-        if SHOOT_PREFIX_LOWER:
-            like_pat = _sql_escape_literal(SHOOT_PREFIX_LOWER) + "%"
-            case_expr = f"CASE WHEN LOWER(REPLACE(path, '/', '\\')) LIKE '{like_pat}' THEN 'shoot' ELSE 'private' END"
-            new_case_expr = f"CASE WHEN LOWER(REPLACE(NEW.path, '/', '\\')) LIKE '{like_pat}' THEN 'shoot' ELSE 'private' END"
-        else:
-            case_expr = "'shoot'"
-            new_case_expr = "'shoot'"
+    if SHOOT_PREFIX_LOWER:
+        like_pat = _sql_escape_literal(SHOOT_PREFIX_LOWER) + "%"
+        case_expr = f"CASE WHEN LOWER(REPLACE(path, '/', '\\')) LIKE '{like_pat}' THEN 'shoot' ELSE 'private' END"
+        new_case_expr = f"CASE WHEN LOWER(REPLACE(NEW.path, '/', '\\')) LIKE '{like_pat}' THEN 'shoot' ELSE 'private' END"
+    else:
+        case_expr = "'shoot'"
+        new_case_expr = "'shoot'"
 
-        conn.execute(
-            f"""
+    conn.execute(
+        f"""
+        UPDATE assets
+        SET space = {case_expr},
+            dir_norm = RTRIM(LOWER(REPLACE(dir_path, '/', '\\')), '\\')
+        """
+    )
+    conn.executescript(
+        f"""
+        DROP TRIGGER IF EXISTS trg_assets_sync_meta_ins;
+        CREATE TRIGGER trg_assets_sync_meta_ins AFTER INSERT ON assets
+        BEGIN
             UPDATE assets
-            SET space = {case_expr},
-                dir_norm = RTRIM(LOWER(REPLACE(dir_path, '/', '\\')), '\\')
-            """
-        )
-        conn.executescript(
-            f"""
-            DROP TRIGGER IF EXISTS trg_assets_sync_meta_ins;
-            CREATE TRIGGER trg_assets_sync_meta_ins AFTER INSERT ON assets
-            BEGIN
-                UPDATE assets
-                SET space = {new_case_expr},
-                    dir_norm = RTRIM(LOWER(REPLACE(NEW.dir_path, '/', '\\')), '\\')
-                WHERE id = NEW.id;
-            END;
+            SET space = {new_case_expr},
+                dir_norm = RTRIM(LOWER(REPLACE(NEW.dir_path, '/', '\\')), '\\')
+            WHERE id = NEW.id;
+        END;
 
-            DROP TRIGGER IF EXISTS trg_assets_sync_meta_upd;
-            CREATE TRIGGER trg_assets_sync_meta_upd AFTER UPDATE OF path, dir_path ON assets
-            BEGIN
-                UPDATE assets
-                SET space = {new_case_expr},
-                    dir_norm = RTRIM(LOWER(REPLACE(NEW.dir_path, '/', '\\')), '\\')
-                WHERE id = NEW.id;
-            END;
-            """
-        )
-        if existing_conn is None:
-            conn.commit()
-    finally:
-        if existing_conn is None:
-            conn.close()
+        DROP TRIGGER IF EXISTS trg_assets_sync_meta_upd;
+        CREATE TRIGGER trg_assets_sync_meta_upd AFTER UPDATE OF path, dir_path ON assets
+        BEGIN
+            UPDATE assets
+            SET space = {new_case_expr},
+                dir_norm = RTRIM(LOWER(REPLACE(NEW.dir_path, '/', '\\')), '\\')
+            WHERE id = NEW.id;
+        END;
+        """
+    )
+    if existing_conn is None:
+        conn.commit()
 
 
 def ensure_db_optimizations() -> None:
-    """Ensure space/dir_norm columns, triggers, and composite indexes exist."""
+    """Ensure space/dir_norm columns, triggers, covering indexes, and FTS5 trigram index exist."""
     conn = get_conn()
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
-        changed = False
-        if "space" not in cols:
-            conn.execute("ALTER TABLE assets ADD COLUMN space TEXT NOT NULL DEFAULT 'private'")
-            changed = True
-        if "dir_norm" not in cols:
-            conn.execute("ALTER TABLE assets ADD COLUMN dir_norm TEXT NOT NULL DEFAULT ''")
-            changed = True
-        if changed:
-            sync_space_triggers_and_rows(conn)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_space_time ON assets(space, capture_time DESC, filename ASC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_space_size ON assets(space, size_bytes DESC, filename ASC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_space_rating ON assets(space, rating DESC, capture_time DESC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_space_dir ON assets(space, dir_norm, capture_time DESC)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_asset_tags_tag_asset ON asset_tags(tag, asset_id)")
-        conn.commit()
-    finally:
-        conn.close()
-
-
-class LRUCache:
-    """Thread-safe bounded LRU cache."""
-
-    def __init__(self, maxsize: int = 256) -> None:
-        self._data: OrderedDict[Any, Any] = OrderedDict()
-        self._maxsize = maxsize
-        self._lock = threading.Lock()
-
-    def get(self, key: Any) -> Any:
-        with self._lock:
-            if key not in self._data:
-                return None
-            self._data.move_to_end(key)
-            return self._data[key]
-
-    def set(self, key: Any, value: Any) -> None:
-        with self._lock:
-            self._data[key] = value
-            self._data.move_to_end(key)
-            if len(self._data) > self._maxsize:
-                self._data.popitem(last=False)
-
-    def clear(self) -> None:
-        with self._lock:
-            self._data.clear()
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(assets)").fetchall()}
+    changed = False
+    if "space" not in cols:
+        conn.execute("ALTER TABLE assets ADD COLUMN space TEXT NOT NULL DEFAULT 'private'")
+        changed = True
+    if "dir_norm" not in cols:
+        conn.execute("ALTER TABLE assets ADD COLUMN dir_norm TEXT NOT NULL DEFAULT ''")
+        changed = True
+    if changed:
+        sync_space_triggers_and_rows(conn)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_space_time ON assets(space, capture_time DESC, filename ASC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_space_size ON assets(space, size_bytes DESC, filename ASC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_space_rating ON assets(space, rating DESC, capture_time DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_assets_space_dir ON assets(space, dir_norm, capture_time DESC)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_asset_tags_tag_asset ON asset_tags(tag, asset_id)")
+    conn.commit()
+    ensure_v11_db_optimizations(DB_PATH, sync_fts=False)
 
 
 _CACHE_LOCK = threading.Lock()
 _INFO_CACHE: Optional[Dict[str, int]] = None
-_FOLDER_CACHE: Dict[str, List[Dict[str, Any]]] = {}
 _TAG_CACHE = LRUCache(maxsize=256)
 _TAG_COUNT_MAP: Dict[str, Dict[str, int]] = {}
 _COUNT_CACHE = LRUCache(maxsize=512)
-_FOLDER_COVER_CACHE = LRUCache(maxsize=2048)
 
 
-def invalidate_caches(spaces_only: bool = False) -> None:
+def invalidate_caches(
+    spaces_only: bool = False,
+    *,
+    clear_asset_meta: bool = False,
+    clear_disk_subdirs: bool = False,
+    space: Optional[str] = None,
+) -> None:
     global _INFO_CACHE
     with _CACHE_LOCK:
         _INFO_CACHE = None
         if not spaces_only:
-            _FOLDER_CACHE.clear()
-            _FOLDER_COVER_CACHE.clear()
+            FOLDER_TREE.invalidate_space(space)
         _TAG_CACHE.clear()
         _TAG_COUNT_MAP.clear()
         _COUNT_CACHE.clear()
+        if clear_asset_meta:
+            ASSET_META_CACHE.clear()
+    if clear_disk_subdirs:
+        invalidate_disk_subdir_cache()
+    bump_cache_epoch()
 
 
 def _normalize_folder(folder: str) -> str:
@@ -235,6 +234,8 @@ def _normalize_folder(folder: str) -> str:
 
 
 def is_shoot_path(path_str: str) -> bool:
+    if not SHOOT_PREFIX_LOWER:
+        return True
     return path_str.replace("/", "\\").lower().startswith(SHOOT_PREFIX_LOWER)
 
 
@@ -258,50 +259,19 @@ def _compute_info_counts() -> Dict[str, int]:
     if _INFO_CACHE is not None:
         return _INFO_CACHE
     conn = get_conn()
-    try:
-        rows = conn.execute("SELECT space, COUNT(*) AS cnt FROM assets GROUP BY space").fetchall()
-        counts = {"shoot": 0, "private": 0}
-        for r in rows:
-            if r["space"] in counts:
-                counts[r["space"]] = int(r["cnt"])
-        with _CACHE_LOCK:
-            _INFO_CACHE = counts
-        return counts
-    finally:
-        conn.close()
+    rows = conn.execute("SELECT space, COUNT(*) AS cnt FROM assets GROUP BY space").fetchall()
+    counts = {"shoot": 0, "private": 0}
+    for r in rows:
+        if r[0] in counts:
+            counts[r[0]] = int(r[1])
+    with _CACHE_LOCK:
+        _INFO_CACHE = counts
+    return counts
 
 
 def _compute_folders_for_space(space: str) -> List[Dict[str, Any]]:
-    cached = _FOLDER_CACHE.get(space)
-    if cached is not None:
-        return cached
     conn = get_conn()
-    try:
-        rows = conn.execute(
-            "SELECT dir_path, COUNT(*) AS cnt FROM assets WHERE space = ? GROUP BY dir_path",
-            (space,),
-        ).fetchall()
-    finally:
-        conn.close()
-
-    rolled: Dict[str, int] = {}
-    for r in rows:
-        dp = r["dir_path"].replace("/", "\\").rstrip("\\")
-        cnt = int(r["cnt"])
-        rolled[dp] = rolled.get(dp, 0) + cnt
-        parts = dp.split("\\")
-        for i in range(2, len(parts)):
-            parent = "\\".join(parts[:i])
-            if space == "shoot" and not is_shoot_path(parent):
-                continue
-            if space == "private" and len(parent) <= 2 and parent.endswith(":"):
-                continue
-            rolled[parent] = rolled.get(parent, 0) + cnt
-
-    result = [{"path": k, "count": v} for k, v in sorted(rolled.items(), key=lambda kv: kv[0].lower())]
-    with _CACHE_LOCK:
-        _FOLDER_CACHE[space] = result
-    return result
+    return FOLDER_TREE.get_flat_folders(conn, space, SHOOT_PREFIX, is_shoot_path)
 
 
 def _compute_tags(space: str, folders: List[str]) -> Dict[str, Any]:
@@ -319,26 +289,23 @@ def _compute_tags(space: str, folders: List[str]) -> Dict[str, Any]:
         params.extend(f_params)
 
     conn = get_conn()
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT t.tag, COUNT(*) AS cnt
-            FROM asset_tags t
-            JOIN assets a ON a.id = t.asset_id
-            WHERE {' AND '.join(clauses)}
-            GROUP BY t.tag
-            ORDER BY t.tag ASC
-            """,
-            params,
-        ).fetchall()
-    finally:
-        conn.close()
+    rows = conn.execute(
+        f"""
+        SELECT t.tag, COUNT(*) AS cnt
+        FROM asset_tags t
+        JOIN assets a ON a.id = t.asset_id
+        WHERE {' AND '.join(clauses)}
+        GROUP BY t.tag
+        ORDER BY t.tag ASC
+        """,
+        params,
+    ).fetchall()
 
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     flat_counts: Dict[str, int] = {}
     for r in rows:
-        t = r["tag"]
-        cnt = int(r["cnt"])
+        t = r[0]
+        cnt = int(r[1])
         flat_counts[t] = cnt
         ns = t.split("/")[0]
         grouped.setdefault(ns, []).append({"tag": t, "count": cnt})
@@ -357,7 +324,8 @@ def _warmup_caches() -> None:
         _compute_info_counts()
         _compute_folders_for_space("shoot")
         _compute_folders_for_space("private")
-        _compute_tags("shoot", [DEFAULT_SHOOT_FOLDER])
+        if DEFAULT_SHOOT_FOLDER:
+            _compute_tags("shoot", [DEFAULT_SHOOT_FOLDER])
         _compute_tags("shoot", [])
         _compute_tags("private", [])
     except Exception:
@@ -387,14 +355,62 @@ def get_lan_ip() -> str:
 
 
 ORDER_BY_MAP: Dict[str, str] = {
-    "time_desc": "a.capture_time DESC, a.filename ASC",
-    "time_asc": "a.capture_time ASC, a.filename ASC",
-    "size_desc": "a.size_bytes DESC, a.filename ASC",
-    "size_asc": "a.size_bytes ASC, a.filename ASC",
-    "name_asc": "LOWER(a.filename) ASC, a.capture_time DESC",
-    "name_desc": "LOWER(a.filename) DESC, a.capture_time DESC",
-    "rating_desc": "a.rating DESC, a.capture_time DESC",
+    "time_desc": "a.capture_time DESC, a.id DESC",
+    "time_asc": "a.capture_time ASC, a.id ASC",
+    "size_desc": "a.size_bytes DESC, a.id DESC",
+    "size_asc": "a.size_bytes ASC, a.id ASC",
+    "name_asc": "a.filename COLLATE NOCASE ASC, a.capture_time DESC, a.id ASC",
+    "name_desc": "a.filename COLLATE NOCASE DESC, a.capture_time DESC, a.id DESC",
+    "rating_desc": "a.rating DESC, a.capture_time DESC, a.id DESC",
 }
+
+
+class CreateFolderRequest(BaseModel):
+    parent_dir: str
+    name: str
+    space: str = "shoot"
+
+
+class CreateFileRequest(BaseModel):
+    parent_dir: str
+    filename: str
+    content: str = ""
+    overwrite: bool = False
+    space: str = "shoot"
+
+
+class RenameEntryRequest(BaseModel):
+    target_type: str  # "file" | "folder"
+    new_name: str
+    asset_id: Optional[int] = None
+    folder_path: str = ""
+    space: str = "shoot"
+
+
+class TransferEntriesRequest(BaseModel):
+    mode: str  # "move" | "copy"
+    dest_dir: str
+    asset_ids: List[int] = []
+    folder_paths: List[str] = []
+    conflict: str = "rename"  # "rename" | "overwrite" | "skip"
+    space: str = "shoot"
+
+
+class DeleteEntriesRequest(BaseModel):
+    asset_ids: List[int] = []
+    folder_paths: List[str] = []
+    permanent: bool = False
+    space: str = "shoot"
+
+
+class RestoreTrashRequest(BaseModel):
+    trash_id: str
+    space: str = "shoot"
+
+
+class RefreshDirRequest(BaseModel):
+    dir_path: str = ""
+    space: str = "shoot"
 
 
 class TagUpdateRequest(BaseModel):
@@ -503,9 +519,14 @@ def _query_matching_assets(
             params.append(exc)
 
     if q.strip():
-        like_q = f"%{q.strip()}%"
-        where_clauses.append("(a.filename LIKE ? OR a.dir_path LIKE ? OR a.tags_json LIKE ?)")
-        params.extend([like_q, like_q, like_q])
+        fts_q = build_fts_match_query(q) if is_fts_ready() else None
+        if fts_q:
+            where_clauses.append("a.id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)")
+            params.append(fts_q)
+        else:
+            like_q = f"%{q.strip()}%"
+            where_clauses.append("(a.filename LIKE ? OR a.dir_path LIKE ? OR a.tags_json LIKE ?)")
+            params.extend([like_q, like_q, like_q])
 
     if min_rating > 0:
         where_clauses.append("a.rating >= ?")
@@ -529,6 +550,7 @@ def api_info() -> Dict[str, Any]:
     ip = get_lan_ip()
     counts = _compute_info_counts()
     return {
+        "version": "1.1.0",
         "lan_ip": ip,
         "url": f"http://{ip}:{SERVER_PORT}",
         "p2p_ip": P2P_VIRTUAL_IP,
@@ -540,12 +562,16 @@ def api_info() -> Dict[str, Any]:
         "shoot_assets": counts["shoot"],
         "private_assets": counts["private"],
         "db_path": str(DB_PATH),
+        "fts_ready": is_fts_ready(),
     }
 
 
 @app.get("/api/qr")
 def api_qr(mode: str = Query(default="lan")) -> Response:
-    url = f"http://{P2P_VIRTUAL_IP}:{SERVER_PORT}" if P2P_VIRTUAL_IP else "" if mode == "p2p" else f"http://{get_lan_ip()}:{SERVER_PORT}"
+    if mode == "p2p":
+        url = f"http://{P2P_VIRTUAL_IP}:{SERVER_PORT}" if P2P_VIRTUAL_IP else f"http://{get_lan_ip()}:{SERVER_PORT}"
+    else:
+        url = f"http://{get_lan_ip()}:{SERVER_PORT}"
     img = qrcode.make(url)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -684,170 +710,364 @@ def api_delete_bookmark(bookmark_id: int) -> Dict[str, Any]:
     return {"deleted": bookmark_id}
 
 
+def _rows_to_items(rows: List[Any]) -> List[Dict[str, Any]]:
+    """Fast tuple-index row serializer (avoids sqlite3.Row dict-name overhead)."""
+    items: List[Dict[str, Any]] = []
+    _loads = json.loads
+    for r in rows:
+        aid = r[0]
+        tname = r[10]
+        pkind = r[5]
+        thumb_url = f"/thumb/{tname}" if tname else f"/thumb/asset/{aid}"
+        items.append(
+            {
+                "id": aid,
+                "path": r[1],
+                "filename": r[2],
+                "dir_path": r[3],
+                "ext": r[4],
+                "primary_kind": pkind,
+                "size_bytes": r[6],
+                "size_mb": round(r[6] / 1048576.0, 2),
+                "capture_time": r[7],
+                "time_calibrated": bool(r[8]),
+                "rating": r[9],
+                "thumb_url": thumb_url,
+                "preview_url": f"/preview/{aid}" if pkind == "photo" else thumb_url,
+                "file_url": f"/file/{aid}",
+                "tags": _loads(r[11]),
+            }
+        )
+    return items
+
+
+def _build_cursor_clause(sort: str, cursor: str) -> Tuple[Optional[str], List[Any]]:
+    """Decode keyset pagination cursor using SQLite row-value tuple seek (true O(log N) B-tree seek)."""
+    if not cursor or "|" not in cursor:
+        return None, []
+    parts = cursor.split("|")
+    try:
+        if sort == "time_desc" and len(parts) == 2:
+            return "(a.capture_time, a.id) < (?, ?)", [parts[0], int(parts[1])]
+        if sort == "time_asc" and len(parts) == 2:
+            return "(a.capture_time, a.id) > (?, ?)", [parts[0], int(parts[1])]
+        if sort == "size_desc" and len(parts) == 2:
+            return "(a.size_bytes, a.id) < (?, ?)", [int(parts[0]), int(parts[1])]
+        if sort == "size_asc" and len(parts) == 2:
+            return "(a.size_bytes, a.id) > (?, ?)", [int(parts[0]), int(parts[1])]
+        if sort == "rating_desc" and len(parts) == 3:
+            return "(a.rating, a.capture_time, a.id) < (?, ?, ?)", [int(parts[0]), parts[1], int(parts[2])]
+    except ValueError:
+        return None, []
+    return None, []
+
+
+def _encode_next_cursor(sort: str, rows: List[Any], limit: int) -> Optional[str]:
+    if len(rows) < limit:
+        return None
+    last = rows[-1]
+    if sort in ("time_desc", "time_asc"):
+        return f"{last[7]}|{last[0]}"
+    if sort in ("size_desc", "size_asc"):
+        return f"{last[6]}|{last[0]}"
+    if sort == "rating_desc":
+        return f"{last[9]}|{last[7]}|{last[0]}"
+    return None
+
+
 @app.get("/api/folders")
-def api_folders(space: str = Query(default="shoot"), q: str = Query(default="")) -> Dict[str, Any]:
-    all_folders = _compute_folders_for_space(space)
+def api_folders(
+    request: Request,
+    space: str = Query(default="shoot"),
+    q: str = Query(default=""),
+) -> Response:
     ql = q.strip().lower()
-    if ql:
-        filtered = [f for f in all_folders if ql in f["path"].lower()]
-    else:
-        filtered = all_folders
-    return {"space": space, "total": len(filtered), "folders": filtered}
+
+    def _build() -> Dict[str, Any]:
+        all_folders = _compute_folders_for_space(space)
+        if ql:
+            filtered = [f for f in all_folders if ql in f["path"].lower()]
+        else:
+            filtered = all_folders
+        return {"space": space, "total": len(filtered), "folders": filtered}
+
+    return make_cached_json_response(request, ("folders", space, ql), _build)
 
 
 @app.get("/api/tags")
-def api_tags(space: str = Query(default="shoot"), folders: List[str] = Query(default=[])) -> Dict[str, Any]:
-    return _compute_tags(space, folders)
+def api_tags(
+    request: Request,
+    space: str = Query(default="shoot"),
+    folders: List[str] = Query(default=[]),
+) -> Response:
+    norm_folders = tuple(sorted({_normalize_folder(f) for f in folders if f.strip()}))
+    return make_cached_json_response(
+        request,
+        ("tags", space, norm_folders),
+        lambda: _compute_tags(space, list(norm_folders)),
+    )
 
 
-def _get_folder_cover(conn: sqlite3.Connection, space: str, folder_path: str) -> Optional[str]:
-    norm = _normalize_folder(folder_path)
-    cache_key = (space, norm)
-    cached = _FOLDER_COVER_CACHE.get(cache_key)
-    if cached is not None:
-        return cached if cached else None
-    prefix_lo = norm + "\\"
-    prefix_hi = norm + "]"
-    row = conn.execute(
-        """
-        SELECT thumb_name FROM assets
-        WHERE space = ?
-          AND (dir_norm = ? OR (dir_norm >= ? AND dir_norm < ?))
-          AND thumb_name IS NOT NULL
-        ORDER BY capture_time DESC
-        LIMIT 1
-        """,
-        (space, norm, prefix_lo, prefix_hi),
-    ).fetchone()
-    val = f"/thumb/{row['thumb_name']}" if (row and row["thumb_name"]) else ""
-    _FOLDER_COVER_CACHE.set(cache_key, val)
-    return val or None
+def _natural_folder_key(name: str) -> List[Any]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", name)]
 
 
 @app.get("/api/browse")
 def api_browse(
+    request: Request,
     space: str = Query(default="shoot"),
     dir: str = Query(default=""),
+    q: str = Query(default=""),
+    recursive: bool = Query(default=False),
+    kind: str = Query(default=""),
+    min_rating: int = Query(default=0),
     sort: str = Query(default="time_desc"),
     limit: int = Query(default=150, le=500),
     offset: int = Query(default=0, ge=0),
-) -> Dict[str, Any]:
-    """High-speed physical folder tree browser: immediate subfolders (with covers) + direct files only."""
+    cursor: str = Query(default=""),
+) -> Response:
+    """
+    v1.1 High-Speed Physical Folder Browser:
+      - O(1) RAM folder graph & single-query precomputed covers (zero N+1 queries)
+      - Live empty-folder merging via cached os.scandir()
+      - Instant current-folder & recursive subtree search powered by FTS5 trigram
+      - Pre-serialized JSON + GZip + ETag/304 response caching
+    """
     clean_space = "private" if space == "private" else "shoot"
     cur_dir = dir.strip().replace("/", "\\").rstrip("\\")
     if not cur_dir and clean_space == "shoot":
         cur_dir = SHOOT_PREFIX
+    ql = q.strip()
+    clean_kind = kind.strip().lower()
 
-    all_folders = _compute_folders_for_space(clean_space)
-    cur_norm = _normalize_folder(cur_dir) if cur_dir else ""
+    cache_key = (
+        "browse",
+        clean_space,
+        _normalize_folder(cur_dir),
+        ql.lower(),
+        recursive,
+        clean_kind,
+        min_rating,
+        sort,
+        limit,
+        offset,
+        cursor,
+    )
 
-    # Find immediate (depth + 1) direct child folders from RAM folder cache
-    direct_children: List[Dict[str, Any]] = []
-    if not cur_norm:
-        # Top-level roots for Private space
-        for f in all_folders:
-            p = f["path"].replace("/", "\\").rstrip("\\")
-            parts = p.split("\\")
-            if (len(parts) == 2 and parts[0].endswith(":")) or (p.startswith("\\\\") and len([x for x in parts if x]) == 2):
-                direct_children.append({"path": p, "name": parts[1], "count": f["count"]})
-    else:
-        prefix = cur_norm + "\\"
-        plen = len(prefix)
-        for f in all_folders:
-            p = f["path"].replace("/", "\\").rstrip("\\")
-            p_low = p.lower()
-            if p_low.startswith(prefix):
-                rem = p[plen:]
-                if rem and "\\" not in rem:
-                    direct_children.append({"path": p, "name": rem, "count": f["count"]})
+    def _build() -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        conn = get_conn()
+        cur_norm = _normalize_folder(cur_dir) if cur_dir else ""
+        allowed_roots = get_configured_roots(APP_CFG)
 
-    # Natural sort subfolders (newest year/name friendly for shoot, natural alpha otherwise)
-    direct_children.sort(key=lambda x: x["name"].lower(), reverse=(cur_norm == SHOOT_PREFIX_LOWER))
+        # 1. O(1) indexed direct subfolders (with precomputed covers — ZERO SQL queries!)
+        indexed_children = FOLDER_TREE.get_direct_children(
+            conn, clean_space, cur_norm, SHOOT_PREFIX, is_shoot_path
+        )
 
-    # Build clickable breadcrumbs
-    breadcrumbs: List[Dict[str, str]] = []
-    if clean_space == "shoot":
-        breadcrumbs.append({"name": "拍摄库", "path": SHOOT_PREFIX})
-        if cur_dir.lower().startswith(SHOOT_PREFIX_LOWER + "\\"):
-            rel_parts = cur_dir[len(SHOOT_PREFIX) + 1:].split("\\")
-            acc = SHOOT_PREFIX
-            for part in rel_parts:
-                acc = f"{acc}\\{part}"
-                breadcrumbs.append({"name": part, "path": acc})
-    else:
-        breadcrumbs.append({"name": "私人库", "path": ""})
-        if cur_dir:
-            parts = cur_dir.split("\\")
-            if len(parts) >= 2 and parts[0].endswith(":"):
-                acc = parts[0]
-                for part in parts[1:]:
+        # Merge live disk subdirectories (including newly created empty folders) in a single SMB check
+        merged_map: Dict[str, Dict[str, Any]] = {
+            _normalize_folder(ch["path"]): dict(ch) for ch in indexed_children
+        }
+        cur_dir_exists = False
+        if cur_dir and fs_find_owning_root(cur_dir, allowed_roots):
+            disk_subs = list_disk_subdirs(cur_dir, allowed_roots)
+            cur_dir_exists = bool(disk_subs) or Path(cur_dir).exists()
+            for disk_ch in disk_subs:
+                dk = _normalize_folder(disk_ch["path"])
+                if dk not in merged_map:
+                    merged_map[dk] = dict(disk_ch)
+        elif not cur_norm and clean_space == "private":
+            # Ensure configured private roots always appear even when completely empty
+            for pr in APP_CFG.get("private_roots", []):
+                pr_clean = normalize_win_path(str(pr))
+                if pr_clean:
+                    pk = _normalize_folder(pr_clean)
+                    if pk not in merged_map and Path(pr_clean).exists():
+                        merged_map[pk] = {
+                            "path": pr_clean,
+                            "name": pr_clean.rsplit("\\", 1)[-1] or pr_clean,
+                            "count": 0,
+                            "direct_count": 0,
+                            "total_bytes": 0,
+                            "cover_url": None,
+                            "is_empty": True,
+                        }
+
+        direct_children = list(merged_map.values())
+
+        # Search filter on subfolders (current level or recursive descendant folders)
+        if ql:
+            ql_low = ql.lower()
+            if recursive and cur_norm:
+                all_space_folders = FOLDER_TREE.get_flat_folders(conn, clean_space, SHOOT_PREFIX, is_shoot_path)
+                prefix = cur_norm + "\\"
+                matched_dirs: Dict[str, Dict[str, Any]] = {}
+                for f in all_space_folders:
+                    fn = _normalize_folder(f["path"])
+                    if fn.startswith(prefix) and ql_low in f["path"][len(prefix):].lower():
+                        idx_node = FOLDER_TREE.get_space_index(conn, clean_space, SHOOT_PREFIX, is_shoot_path)["nodes"].get(fn)
+                        matched_dirs[fn] = {
+                            "path": f["path"],
+                            "name": f["path"].rsplit("\\", 1)[-1],
+                            "rel_path": f["path"][len(cur_dir) + 1:] if len(f["path"]) > len(cur_dir) else f["path"],
+                            "count": f["count"],
+                            "direct_count": idx_node["direct_count"] if idx_node else 0,
+                            "total_bytes": idx_node["total_bytes"] if idx_node else 0,
+                            "cover_url": idx_node["cover_url"] if idx_node else None,
+                            "is_empty": f["count"] == 0,
+                        }
+                # Include matching empty direct children as well
+                for ch in direct_children:
+                    if ql_low in ch["name"].lower():
+                        ck = _normalize_folder(ch["path"])
+                        if ck not in matched_dirs:
+                            matched_dirs[ck] = ch
+                direct_children = list(matched_dirs.values())
+            else:
+                direct_children = [ch for ch in direct_children if ql_low in ch["name"].lower()]
+
+        # Sort subfolders cleanly (newest year/event first at shoot root, natural sort elsewhere)
+        if sort == "name_desc":
+            direct_children.sort(key=lambda x: _natural_folder_key(x["name"]), reverse=True)
+        elif sort == "size_desc":
+            direct_children.sort(key=lambda x: (x.get("total_bytes", 0), x.get("count", 0)), reverse=True)
+        elif sort == "size_asc":
+            direct_children.sort(key=lambda x: (x.get("total_bytes", 0), x.get("count", 0)))
+        else:
+            direct_children.sort(
+                key=lambda x: _natural_folder_key(x["name"]),
+                reverse=(cur_norm == SHOOT_PREFIX_LOWER and sort != "name_asc"),
+            )
+
+        # 2. Build clickable breadcrumbs
+        breadcrumbs: List[Dict[str, str]] = []
+        if clean_space == "shoot":
+            breadcrumbs.append({"name": "拍摄库", "path": SHOOT_PREFIX})
+            if SHOOT_PREFIX and cur_dir.lower().startswith(SHOOT_PREFIX_LOWER + "\\"):
+                rel_parts = cur_dir[len(SHOOT_PREFIX) + 1:].split("\\")
+                acc = SHOOT_PREFIX
+                for part in rel_parts:
                     acc = f"{acc}\\{part}"
                     breadcrumbs.append({"name": part, "path": acc})
+        else:
+            breadcrumbs.append({"name": "私人库", "path": ""})
+            if cur_dir:
+                parts = cur_dir.split("\\")
+                if cur_dir.startswith("\\\\"):
+                    non_empty = [p for p in parts if p]
+                    if len(non_empty) >= 2:
+                        acc = "\\\\" + non_empty[0] + "\\" + non_empty[1]
+                        breadcrumbs.append({"name": non_empty[1], "path": acc})
+                        for part in non_empty[2:]:
+                            acc = f"{acc}\\{part}"
+                            breadcrumbs.append({"name": part, "path": acc})
+                elif len(parts) >= 2 and parts[0].endswith(":"):
+                    acc = parts[0]
+                    for part in parts[1:]:
+                        acc = f"{acc}\\{part}"
+                        breadcrumbs.append({"name": part, "path": acc})
 
-    order_sql = ORDER_BY_MAP.get(sort, ORDER_BY_MAP["time_desc"])
-    conn = get_conn()
-    try:
-        for ch in direct_children:
-            ch["cover_url"] = _get_folder_cover(conn, clean_space, ch["path"])
+        parent_dir = breadcrumbs[-2]["path"] if len(breadcrumbs) >= 2 else ""
 
+        # 3. Query files in current folder (or recursive subtree when searching)
+        order_sql = ORDER_BY_MAP.get(sort, ORDER_BY_MAP["time_desc"])
+        fts_used = False
         if cur_norm:
-            total = int(
-                conn.execute(
-                    "SELECT COUNT(*) FROM assets WHERE space = ? AND dir_norm = ?",
-                    (clean_space, cur_norm),
-                ).fetchone()[0]
-            )
-            rows = conn.execute(
-                f"""
-                SELECT a.id, a.path, a.filename, a.dir_path, a.ext, a.primary_kind, a.size_bytes,
-                       a.capture_time, a.time_calibrated, a.rating, a.thumb_name, a.tags_json
-                FROM assets a
-                WHERE a.space = ? AND a.dir_norm = ?
-                ORDER BY {order_sql}
-                LIMIT ? OFFSET ?
-                """,
-                (clean_space, cur_norm, limit, offset),
-            ).fetchall()
+            where_clauses: List[str] = ["a.space = ?"]
+            params: List[Any] = [clean_space]
+            if recursive and ql:
+                prefix_lo = cur_norm + "\\"
+                prefix_hi = cur_norm + "]"
+                where_clauses.append("(a.dir_norm = ? OR (a.dir_norm >= ? AND a.dir_norm < ?))")
+                params.extend([cur_norm, prefix_lo, prefix_hi])
+            else:
+                where_clauses.append("a.dir_norm = ?")
+                params.append(cur_norm)
+
+            if clean_kind:
+                where_clauses.append("a.primary_kind = ?")
+                params.append(clean_kind)
+
+            if min_rating > 0:
+                where_clauses.append("a.rating >= ?")
+                params.append(min_rating)
+
+            if ql:
+                fts_q = build_fts_match_query(ql) if is_fts_ready() else None
+                if fts_q:
+                    where_clauses.append("a.id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)")
+                    params.append(fts_q)
+                    fts_used = True
+                else:
+                    like_q = f"%{ql}%"
+                    where_clauses.append("(a.filename LIKE ? OR a.dir_path LIKE ? OR a.tags_json LIKE ?)")
+                    params.extend([like_q, like_q, like_q])
+
+            base_where = " AND ".join(where_clauses)
+            count_key = ("browse_cnt", clean_space, cur_norm, ql.lower(), recursive, clean_kind, min_rating)
+            total = _COUNT_CACHE.get(count_key)
+            if total is None:
+                total = int(
+                    conn.execute(f"SELECT COUNT(*) FROM assets a WHERE {base_where}", params).fetchone()[0]
+                )
+                _COUNT_CACHE.set(count_key, total)
+
+            cur_clause, cur_params = _build_cursor_clause(sort, cursor)
+            if cur_clause:
+                rows = conn.execute(
+                    f"""
+                    SELECT a.id, a.path, a.filename, a.dir_path, a.ext, a.primary_kind, a.size_bytes,
+                           a.capture_time, a.time_calibrated, a.rating, a.thumb_name, a.tags_json
+                    FROM assets a
+                    WHERE {base_where} AND {cur_clause}
+                    ORDER BY {order_sql}
+                    LIMIT ?
+                    """,
+                    params + cur_params + [limit],
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT a.id, a.path, a.filename, a.dir_path, a.ext, a.primary_kind, a.size_bytes,
+                           a.capture_time, a.time_calibrated, a.rating, a.thumb_name, a.tags_json
+                    FROM assets a
+                    WHERE {base_where}
+                    ORDER BY {order_sql}
+                    LIMIT ? OFFSET ?
+                    """,
+                    params + [limit, offset],
+                ).fetchall()
         else:
             total = 0
             rows = []
-    finally:
-        conn.close()
 
-    items = []
-    for r in rows:
-        thumb_url = f"/thumb/{r['thumb_name']}" if r["thumb_name"] else f"/thumb/asset/{r['id']}"
-        items.append(
-            {
-                "id": r["id"],
-                "path": r["path"],
-                "filename": r["filename"],
-                "dir_path": r["dir_path"],
-                "ext": r["ext"],
-                "primary_kind": r["primary_kind"],
-                "size_mb": round(r["size_bytes"] / (1024 * 1024), 2),
-                "capture_time": r["capture_time"],
-                "time_calibrated": bool(r["time_calibrated"]),
-                "rating": r["rating"],
-                "thumb_url": thumb_url,
-                "preview_url": f"/preview/{r['id']}" if r["primary_kind"] == "photo" else thumb_url,
-                "file_url": f"/file/{r['id']}",
-                "tags": json.loads(r["tags_json"]),
-            }
-        )
+        can_write = bool(cur_dir and cur_dir_exists)
+        items = _rows_to_items(rows)
+        next_cursor = _encode_next_cursor(sort, rows, limit)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-    return {
-        "space": clean_space,
-        "current_dir": cur_dir,
-        "breadcrumbs": breadcrumbs,
-        "subfolders": direct_children,
-        "total": total,
-        "items": items,
-    }
+        return {
+            "space": clean_space,
+            "current_dir": cur_dir,
+            "parent_dir": parent_dir,
+            "can_write": can_write,
+            "breadcrumbs": breadcrumbs,
+            "subfolders": direct_children,
+            "total_subfolders": len(direct_children),
+            "total": total,
+            "items": items,
+            "next_cursor": next_cursor,
+            "fts_used": fts_used,
+            "query_ms": elapsed_ms,
+        }
+
+    return make_cached_json_response(request, cache_key, _build)
 
 
 @app.get("/api/assets")
 def api_assets(
+    request: Request,
     space: str = Query(default="shoot"),
     folders: List[str] = Query(default=[]),
     include: List[str] = Query(default=[]),
@@ -857,57 +1077,83 @@ def api_assets(
     sort: str = Query(default="time_desc"),
     limit: int = Query(default=150, le=500),
     offset: int = Query(default=0, ge=0),
-) -> Dict[str, Any]:
+    cursor: str = Query(default=""),
+) -> Response:
     clean_space = "private" if space == "private" else "shoot"
-    join_sql = ""
-    where_clauses: List[str] = ["a.space = ?"]
-    params: List[Any] = [clean_space]
+    clean_inc = sorted({t for t in include if t.strip()})
+    clean_exc = sorted({e for e in exclude if e.strip()})
+    norm_folders = tuple(sorted({_normalize_folder(f) for f in folders if f.strip()}))
+    ql = q.strip()
 
-    # Tag-first INNER JOIN: pick rarest include tag first so SQLite enters via idx_asset_tags_tag_asset
-    clean_inc = [t for t in include if t.strip()]
-    if clean_inc:
-        tag_counts = _TAG_COUNT_MAP.get(clean_space, {})
-        clean_inc.sort(key=lambda t: tag_counts.get(t, 10**9))
-        first_tag = clean_inc[0]
-        join_sql = "INNER JOIN asset_tags t0 ON t0.asset_id = a.id AND t0.tag = ?"
-        params = [first_tag] + params
-        for inc in clean_inc[1:]:
-            where_clauses.append("EXISTS (SELECT 1 FROM asset_tags tx WHERE tx.asset_id = a.id AND tx.tag = ?)")
-            params.append(inc)
+    cache_key = (
+        "assets",
+        clean_space,
+        norm_folders,
+        tuple(clean_inc),
+        tuple(clean_exc),
+        ql.lower(),
+        min_rating,
+        sort,
+        limit,
+        offset,
+        cursor,
+    )
 
-    f_clause, f_params = folder_sql_clause(folders)
-    if f_clause:
-        where_clauses.append(f_clause)
-        params.extend(f_params)
+    def _build() -> Dict[str, Any]:
+        join_sql = ""
+        where_clauses: List[str] = ["a.space = ?"]
+        params: List[Any] = [clean_space]
 
-    for exc in exclude:
-        if exc.strip():
+        # Tag-first INNER JOIN: pick rarest include tag first so SQLite enters via idx_asset_tags_tag_asset
+        inc_list = list(clean_inc)
+        if inc_list:
+            tag_counts = _TAG_COUNT_MAP.get(clean_space, {})
+            inc_list.sort(key=lambda t: tag_counts.get(t, 10**9))
+            first_tag = inc_list[0]
+            join_sql = "INNER JOIN asset_tags t0 ON t0.asset_id = a.id AND t0.tag = ?"
+            params = [first_tag] + params
+            for inc in inc_list[1:]:
+                where_clauses.append("EXISTS (SELECT 1 FROM asset_tags tx WHERE tx.asset_id = a.id AND tx.tag = ?)")
+                params.append(inc)
+
+        f_clause, f_params = folder_sql_clause(list(norm_folders))
+        if f_clause:
+            where_clauses.append(f_clause)
+            params.extend(f_params)
+
+        for exc in clean_exc:
             where_clauses.append("NOT EXISTS (SELECT 1 FROM asset_tags te WHERE te.asset_id = a.id AND te.tag = ?)")
             params.append(exc)
 
-    if q.strip():
-        like_q = f"%{q.strip()}%"
-        where_clauses.append("(a.filename LIKE ? OR a.dir_path LIKE ? OR a.tags_json LIKE ?)")
-        params.extend([like_q, like_q, like_q])
+        fts_used = False
+        if ql:
+            fts_q = build_fts_match_query(ql) if is_fts_ready() else None
+            if fts_q:
+                where_clauses.append("a.id IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)")
+                params.append(fts_q)
+                fts_used = True
+            else:
+                like_q = f"%{ql}%"
+                where_clauses.append("(a.filename LIKE ? OR a.dir_path LIKE ? OR a.tags_json LIKE ?)")
+                params.extend([like_q, like_q, like_q])
 
-    if min_rating > 0:
-        where_clauses.append("a.rating >= ?")
-        params.append(min_rating)
+        if min_rating > 0:
+            where_clauses.append("a.rating >= ?")
+            params.append(min_rating)
 
-    where_sql = " AND ".join(where_clauses)
-    order_sql = ORDER_BY_MAP.get(sort, ORDER_BY_MAP["time_desc"])
+        where_sql = " AND ".join(where_clauses)
+        order_sql = ORDER_BY_MAP.get(sort, ORDER_BY_MAP["time_desc"])
 
-    count_key = (
-        clean_space,
-        tuple(sorted(_normalize_folder(f) for f in folders if f.strip())),
-        tuple(sorted(clean_inc)),
-        tuple(sorted(e for e in exclude if e.strip())),
-        q.strip().lower(),
-        min_rating,
-    )
+        count_key = (
+            clean_space,
+            norm_folders,
+            tuple(clean_inc),
+            tuple(clean_exc),
+            ql.lower(),
+            min_rating,
+        )
 
-    conn = get_conn()
-    try:
+        conn = get_conn()
         total = _COUNT_CACHE.get(count_key)
         if total is None:
             total = int(
@@ -918,43 +1164,215 @@ def api_assets(
             )
             _COUNT_CACHE.set(count_key, total)
 
-        rows = conn.execute(
-            f"""
-            SELECT a.id, a.path, a.filename, a.dir_path, a.ext, a.primary_kind, a.size_bytes,
-                   a.capture_time, a.time_calibrated, a.rating, a.thumb_name, a.tags_json
-            FROM assets a
-            {join_sql}
-            WHERE {where_sql}
-            ORDER BY {order_sql}
-            LIMIT ? OFFSET ?
-            """,
-            params + [limit, offset],
-        ).fetchall()
-    finally:
-        conn.close()
+        cur_clause, cur_params = _build_cursor_clause(sort, cursor)
+        if cur_clause:
+            rows = conn.execute(
+                f"""
+                SELECT a.id, a.path, a.filename, a.dir_path, a.ext, a.primary_kind, a.size_bytes,
+                       a.capture_time, a.time_calibrated, a.rating, a.thumb_name, a.tags_json
+                FROM assets a
+                {join_sql}
+                WHERE {where_sql} AND {cur_clause}
+                ORDER BY {order_sql}
+                LIMIT ?
+                """,
+                params + cur_params + [limit],
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"""
+                SELECT a.id, a.path, a.filename, a.dir_path, a.ext, a.primary_kind, a.size_bytes,
+                       a.capture_time, a.time_calibrated, a.rating, a.thumb_name, a.tags_json
+                FROM assets a
+                {join_sql}
+                WHERE {where_sql}
+                ORDER BY {order_sql}
+                LIMIT ? OFFSET ?
+                """,
+                params + [limit, offset],
+            ).fetchall()
 
-    items = []
-    for r in rows:
-        thumb_url = f"/thumb/{r['thumb_name']}" if r["thumb_name"] else f"/thumb/asset/{r['id']}"
-        items.append(
-            {
-                "id": r["id"],
-                "path": r["path"],
-                "filename": r["filename"],
-                "dir_path": r["dir_path"],
-                "ext": r["ext"],
-                "primary_kind": r["primary_kind"],
-                "size_mb": round(r["size_bytes"] / (1024 * 1024), 2),
-                "capture_time": r["capture_time"],
-                "time_calibrated": bool(r["time_calibrated"]),
-                "rating": r["rating"],
-                "thumb_url": thumb_url,
-                "preview_url": f"/preview/{r['id']}" if r["primary_kind"] == "photo" else thumb_url,
-                "file_url": f"/file/{r['id']}",
-                "tags": json.loads(r["tags_json"]),
-            }
-        )
-    return {"space": clean_space, "total": total, "items": items}
+        items = _rows_to_items(rows)
+        next_cursor = _encode_next_cursor(sort, rows, limit)
+        return {
+            "space": clean_space,
+            "total": total,
+            "items": items,
+            "next_cursor": next_cursor,
+            "fts_used": fts_used,
+        }
+
+    return make_cached_json_response(request, cache_key, _build)
+
+
+# ================= v1.1 FOLDER VIEW FILE & FOLDER CRUD ENDPOINTS =================
+
+
+@app.post("/api/fs/folder")
+def api_fs_create_folder(req: CreateFolderRequest) -> Dict[str, Any]:
+    allowed = get_configured_roots(APP_CFG)
+    res = fs_create_folder(req.parent_dir, req.name, allowed)
+    clean_space = "private" if req.space == "private" else "shoot"
+    FOLDER_TREE.patch_add_folder(clean_space, res["folder"]["path"])
+    bump_cache_epoch()
+    return res
+
+
+@app.post("/api/fs/file")
+def api_fs_create_file(req: CreateFileRequest) -> Dict[str, Any]:
+    allowed = get_configured_roots(APP_CFG)
+    conn = get_conn()
+    res = fs_create_text_file(
+        conn, req.parent_dir, req.filename, req.content, allowed, overwrite=req.overwrite
+    )
+    invalidate_caches(spaces_only=False, space="private" if req.space == "private" else "shoot")
+    return res
+
+
+@app.post("/api/fs/upload")
+def api_fs_upload(
+    target_dir: str = Form(...),
+    space: str = Form(default="shoot"),
+    conflict: str = Form(default="rename"),
+    files: List[UploadFile] = File(...),
+) -> Dict[str, Any]:
+    allowed = get_configured_roots(APP_CFG)
+    if not files:
+        raise HTTPException(status_code=400, detail="No files provided for upload")
+    conn = get_conn()
+    uploaded: List[Dict[str, Any]] = []
+    skipped: List[str] = []
+    errors: List[str] = []
+    total_bytes = 0
+    for uf in files:
+        fname = uf.filename or "unnamed"
+        try:
+            res = fs_save_uploaded_stream(conn, target_dir, fname, uf.file, conflict, allowed)
+            if res["status"] == "uploaded":
+                uploaded.append(res["item"])
+                total_bytes += int(res.get("bytes", 0))
+            else:
+                skipped.append(fname)
+        except HTTPException as he:
+            errors.append(f"{fname}: {he.detail}")
+        except Exception as exc:
+            errors.append(f"{fname}: {exc}")
+        finally:
+            try:
+                uf.file.close()
+            except Exception:
+                pass
+
+    if uploaded:
+        invalidate_caches(spaces_only=False, space="private" if space == "private" else "shoot")
+    return {
+        "ok": True,
+        "uploaded_count": len(uploaded),
+        "skipped_count": len(skipped),
+        "total_bytes": total_bytes,
+        "items": uploaded,
+        "errors": errors[:20],
+    }
+
+
+@app.post("/api/fs/rename")
+def api_fs_rename(req: RenameEntryRequest) -> Dict[str, Any]:
+    allowed = get_configured_roots(APP_CFG)
+    conn = get_conn()
+    res = fs_rename_entry(
+        conn,
+        req.target_type,
+        req.new_name,
+        allowed,
+        asset_id=req.asset_id,
+        folder_path=req.folder_path,
+        bookmarks_io=(_load_bookmarks_file, _save_bookmarks_file),
+    )
+    if req.target_type == "file" and req.asset_id is not None:
+        ASSET_META_CACHE.delete(req.asset_id)
+        bump_cache_epoch()
+    else:
+        invalidate_caches(spaces_only=False, clear_asset_meta=True)
+    return res
+
+
+@app.post("/api/fs/transfer")
+def api_fs_transfer(req: TransferEntriesRequest) -> Dict[str, Any]:
+    allowed = get_configured_roots(APP_CFG)
+    conn = get_conn()
+    res = fs_transfer_entries(
+        conn,
+        req.mode,
+        req.dest_dir,
+        req.asset_ids,
+        req.folder_paths,
+        req.conflict,
+        allowed,
+        bookmarks_io=(_load_bookmarks_file, _save_bookmarks_file),
+    )
+    if res["processed_files"] > 0 or res["processed_folders"] > 0:
+        invalidate_caches(spaces_only=False, clear_asset_meta=True)
+    return res
+
+
+@app.post("/api/fs/delete")
+def api_fs_delete(req: DeleteEntriesRequest) -> Dict[str, Any]:
+    if not req.asset_ids and not req.folder_paths:
+        raise HTTPException(status_code=400, detail="Nothing selected to delete")
+    allowed = get_configured_roots(APP_CFG)
+    conn = get_conn()
+    res = fs_delete_entries(
+        conn,
+        req.asset_ids,
+        req.folder_paths,
+        req.permanent,
+        allowed,
+        bookmarks_io=(_load_bookmarks_file, _save_bookmarks_file),
+    )
+    for aid in res.get("removed_ids", []):
+        ASSET_META_CACHE.delete(aid)
+    invalidate_caches(spaces_only=False, clear_disk_subdirs=True)
+    return res
+
+
+@app.post("/api/fs/restore")
+def api_fs_restore(req: RestoreTrashRequest) -> Dict[str, Any]:
+    allowed = get_configured_roots(APP_CFG)
+    conn = get_conn()
+    res = fs_restore_trash_entry(conn, req.trash_id, allowed)
+    invalidate_caches(spaces_only=False, clear_disk_subdirs=True)
+    return res
+
+
+@app.get("/api/fs/stat")
+def api_fs_stat(
+    target_type: str = Query(default="folder"),
+    asset_id: Optional[int] = Query(default=None),
+    folder_path: str = Query(default=""),
+) -> Dict[str, Any]:
+    allowed = get_configured_roots(APP_CFG)
+    conn = get_conn()
+    return fs_stat_entry(conn, target_type, allowed, asset_id=asset_id, folder_path=folder_path)
+
+
+@app.post("/api/fs/refresh")
+def api_fs_refresh(req: RefreshDirRequest) -> Dict[str, Any]:
+    invalidate_disk_subdir_cache(req.dir_path or None)
+    invalidate_caches(spaces_only=False, space="private" if req.space == "private" else "shoot")
+    return {"ok": True, "epoch": get_cache_epoch()}
+
+
+@app.get("/api/perf/stats")
+def api_perf_stats() -> Dict[str, Any]:
+    return {
+        "version": "1.1.0",
+        "cache_epoch": get_cache_epoch(),
+        "fts_ready": is_fts_ready(),
+        "response_cache": {"size": len(RESPONSE_CACHE), "hits": RESPONSE_CACHE.hits, "misses": RESPONSE_CACHE.misses},
+        "asset_meta_cache": {"size": len(ASSET_META_CACHE), "hits": ASSET_META_CACHE.hits, "misses": ASSET_META_CACHE.misses},
+        "count_cache": {"size": len(_COUNT_CACHE), "hits": _COUNT_CACHE.hits, "misses": _COUNT_CACHE.misses},
+        "tag_cache": {"size": len(_TAG_CACHE), "hits": _TAG_CACHE.hits, "misses": _TAG_CACHE.misses},
+    }
 
 
 @app.post("/api/assets/tag")
@@ -965,60 +1383,55 @@ def api_update_tags(req: TagUpdateRequest) -> Dict[str, Any]:
     conn = get_conn()
     updated = 0
     xmp_synced = 0
-    try:
-        for aid in req.asset_ids:
-            row = conn.execute("SELECT path, tags_json, rating FROM assets WHERE id = ?", (aid,)).fetchone()
-            if not row:
-                continue
-            fpath = Path(row["path"])
-            xmp_path = Path(f"{fpath}.xmp")
-            current_tags = set(json.loads(row["tags_json"])) | read_existing_xmp_tags(xmp_path)
+    for aid in req.asset_ids:
+        row = conn.execute("SELECT path, tags_json, rating FROM assets WHERE id = ?", (aid,)).fetchone()
+        if not row:
+            continue
+        fpath = Path(row["path"])
+        xmp_path = Path(f"{fpath}.xmp")
+        current_tags = set(json.loads(row["tags_json"])) | read_existing_xmp_tags(xmp_path)
 
-            for t in req.add_tags:
-                clean = t.strip().strip("/")
-                if clean:
-                    current_tags.add(clean)
-            for t in req.remove_tags:
-                clean = t.strip().strip("/")
-                current_tags.discard(clean)
+        for t in req.add_tags:
+            clean = t.strip().strip("/")
+            if clean:
+                current_tags.add(clean)
+        for t in req.remove_tags:
+            clean = t.strip().strip("/")
+            current_tags.discard(clean)
 
-            new_rating = max(0, min(5, int(req.rating))) if req.rating is not None else int(row["rating"])
-            if req.rating is not None:
-                # Sync rating cleanly into Rating/N星 tag namespace for instant sidebar filtering
-                current_tags = {t for t in current_tags if not (t == "Rating" or t.startswith("Rating/"))}
-                if new_rating > 0:
-                    current_tags.add(f"Rating/{new_rating}星")
-            sorted_tags = sorted(current_tags)
+        new_rating = max(0, min(5, int(req.rating))) if req.rating is not None else int(row["rating"])
+        if req.rating is not None:
+            # Sync rating cleanly into Rating/N星 tag namespace for instant sidebar filtering
+            current_tags = {t for t in current_tags if not (t == "Rating" or t.startswith("Rating/"))}
+            if new_rating > 0:
+                current_tags.add(f"Rating/{new_rating}星")
+        sorted_tags = sorted(current_tags)
 
-            conn.execute(
-                "UPDATE assets SET tags_json = ?, rating = ? WHERE id = ?",
-                (json.dumps(sorted_tags, ensure_ascii=False), new_rating, aid),
-            )
-            conn.execute("DELETE FROM asset_tags WHERE asset_id = ?", (aid,))
-            expanded = set()
-            for t in sorted_tags:
-                parts = t.split("/")
-                for i in range(1, len(parts) + 1):
-                    expanded.add("/".join(parts[:i]))
-            conn.executemany(
-                "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?, ?)",
-                [(aid, t) for t in expanded],
-            )
-            updated += 1
+        conn.execute(
+            "UPDATE assets SET tags_json = ?, rating = ? WHERE id = ?",
+            (json.dumps(sorted_tags, ensure_ascii=False), new_rating, aid),
+        )
+        conn.execute("DELETE FROM asset_tags WHERE asset_id = ?", (aid,))
+        expanded = set()
+        for t in sorted_tags:
+            parts = t.split("/")
+            for i in range(1, len(parts) + 1):
+                expanded.add("/".join(parts[:i]))
+        conn.executemany(
+            "INSERT OR IGNORE INTO asset_tags (asset_id, tag) VALUES (?, ?)",
+            [(aid, t) for t in expanded],
+        )
+        updated += 1
 
-            try:
-                if fpath.parent.exists():
-                    write_xmp_sidecar(xmp_path, current_tags, rating=new_rating if new_rating > 0 else None)
-                    xmp_synced += 1
-            except OSError:
-                pass
+        try:
+            if fpath.parent.exists():
+                write_xmp_sidecar(xmp_path, current_tags, rating=new_rating if new_rating > 0 else None)
+                xmp_synced += 1
+        except OSError:
+            pass
 
-        conn.commit()
-    finally:
-        conn.close()
-
+    conn.commit()
     invalidate_caches(spaces_only=True)
-    threading.Thread(target=_warmup_caches, daemon=True).start()
     return {"updated": updated, "xmp_synced": xmp_synced}
 
 
@@ -1032,49 +1445,88 @@ def api_scan(req: ScanRequest, request: Request) -> Dict[str, Any]:
     if not p.exists():
         raise HTTPException(status_code=404, detail=f"Directory not found: {req.root_path}")
     res = scan_directory(p, write_xmp=True, make_thumbs=True, max_files=req.max_files)
-    invalidate_caches(spaces_only=False)
+    invalidate_caches(spaces_only=False, clear_asset_meta=True, clear_disk_subdirs=True)
     threading.Thread(target=_warmup_caches, daemon=True).start()
     return res
 
 
+def _get_asset_meta_cached(asset_id: int) -> Optional[Dict[str, Any]]:
+    """Zero-DB LRU lookup for media serving endpoints (/preview, /original-view, /thumb, /file)."""
+    cached = ASSET_META_CACHE.get(asset_id)
+    if cached is not None:
+        return cached
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT path, filename, ext, primary_kind, thumb_name FROM assets WHERE id = ?",
+        (asset_id,),
+    ).fetchone()
+    if not row:
+        return None
+    meta = {
+        "path": row[0],
+        "filename": row[1],
+        "ext": row[2],
+        "primary_kind": row[3],
+        "thumb_name": row[4],
+    }
+    ASSET_META_CACHE.set(asset_id, meta)
+    return meta
+
+
 def _build_hd_preview(src: Path, dest: Path) -> bool:
-    """Generate a crisp 1600px JPEG preview for fast fullscreen swiping over 4G/5G."""
-    ext = src.suffix.lower()
-    try:
-        if ext in RAW_EXTS and EXIFTOOL_BIN:
-            for tag in ("-JpgFromRaw", "-PreviewImage"):
-                proc = subprocess.run(
-                    [EXIFTOOL_BIN, "-b", tag, str(src)],
-                    capture_output=True,
-                    timeout=15,
-                )
-                if proc.returncode == 0 and len(proc.stdout) > 4096:
-                    with Image.open(io.BytesIO(proc.stdout)) as im:
-                        im = ImageOps.exif_transpose(im)
-                        im.thumbnail((1600, 1600))
-                        im.convert("RGB").save(dest, "JPEG", quality=84, optimize=True)
-                    return True
+    """Generate a crisp 1600px JPEG preview with per-key lock deduplication and DCT draft decoding."""
+    lk = PREVIEW_LOCK_POOL.acquire_lock(str(dest))
+    with lk:
+        if dest.exists():
+            return True
+        ext = src.suffix.lower()
+        tmp_dest = dest.with_suffix(".tmp.jpg")
+        try:
+            if ext in RAW_EXTS and EXIFTOOL_BIN:
+                for tag in ("-JpgFromRaw", "-PreviewImage"):
+                    proc = subprocess.run(
+                        [EXIFTOOL_BIN, "-b", tag, str(src)],
+                        capture_output=True,
+                        timeout=15,
+                    )
+                    if proc.returncode == 0 and len(proc.stdout) > 4096:
+                        with Image.open(io.BytesIO(proc.stdout)) as im:
+                            try:
+                                im.draft("RGB", (1600, 1600))
+                            except Exception:
+                                pass
+                            im = ImageOps.exif_transpose(im)
+                            im.thumbnail((1600, 1600))
+                            im.convert("RGB").save(tmp_dest, "JPEG", quality=84, optimize=True)
+                        os.replace(tmp_dest, dest)
+                        return True
+                return False
+            with Image.open(src) as im:
+                if ext in (".jpg", ".jpeg"):
+                    try:
+                        im.draft("RGB", (1600, 1600))
+                    except Exception:
+                        pass
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((1600, 1600))
+                im.convert("RGB").save(tmp_dest, "JPEG", quality=84, optimize=True)
+            os.replace(tmp_dest, dest)
+            return True
+        except Exception:
+            try:
+                tmp_dest.unlink(missing_ok=True)
+            except Exception:
+                pass
             return False
-        with Image.open(src) as im:
-            im = ImageOps.exif_transpose(im)
-            im.thumbnail((1600, 1600))
-            im.convert("RGB").save(dest, "JPEG", quality=84, optimize=True)
-        return True
-    except Exception:
-        return False
 
 
 @app.get("/original-view/{asset_id}")
 def serve_original_view(asset_id: int) -> FileResponse:
     """Serve true 1:1 original photo for Compare View; for RAW files extract full-res embedded JPEG."""
-    conn = get_conn()
-    try:
-        row = conn.execute("SELECT path, ext, primary_kind, thumb_name FROM assets WHERE id = ?", (asset_id,)).fetchone()
-    finally:
-        conn.close()
-    if not row:
+    meta = _get_asset_meta_cached(asset_id)
+    if not meta:
         raise HTTPException(status_code=404, detail="Asset not found")
-    p = Path(row["path"])
+    p = Path(meta["path"])
     if not p.exists():
         raise HTTPException(status_code=404, detail="Original file offline")
     ext = p.suffix.lower()
@@ -1089,14 +1541,19 @@ def serve_original_view(asset_id: int) -> FileResponse:
         key = hashlib.sha1(str(p).encode("utf-8")).hexdigest()[:20]
         full_jpg = PREVIEW_DIR / f"{key}_full.jpg"
         if not full_jpg.exists():
-            for tag in ("-JpgFromRaw", "-PreviewImage"):
-                try:
-                    proc = subprocess.run([EXIFTOOL_BIN, "-b", tag, str(p)], capture_output=True, timeout=20)
-                    if proc.returncode == 0 and len(proc.stdout) > 8192:
-                        full_jpg.write_bytes(proc.stdout)
-                        break
-                except Exception:
-                    pass
+            lk = PREVIEW_LOCK_POOL.acquire_lock(str(full_jpg))
+            with lk:
+                if not full_jpg.exists():
+                    for tag in ("-JpgFromRaw", "-PreviewImage"):
+                        try:
+                            proc = subprocess.run([EXIFTOOL_BIN, "-b", tag, str(p)], capture_output=True, timeout=20)
+                            if proc.returncode == 0 and len(proc.stdout) > 8192:
+                                tmp_f = full_jpg.with_suffix(".tmp.jpg")
+                                tmp_f.write_bytes(proc.stdout)
+                                os.replace(tmp_f, full_jpg)
+                                break
+                        except Exception:
+                            pass
         if full_jpg.exists():
             return FileResponse(
                 str(full_jpg),
@@ -1139,78 +1596,73 @@ def api_organize(req: OrganizeRequest) -> Dict[str, Any]:
     mode = "copy" if req.mode == "copy" else "move"
 
     conn = get_conn()
-    try:
-        rows = _query_matching_assets(
-            conn, req.asset_ids, req.space, req.folders, req.include, req.exclude, req.q, req.min_rating, limit=5000
-        )
-        summary = {"JPG": 0, "RAW": 0, "VIDEO": 0, "OTHER": 0}
-        planned: List[Tuple[sqlite3.Row, Path, Path, str]] = []
-        skipped = 0
+    rows = _query_matching_assets(
+        conn, req.asset_ids, req.space, req.folders, req.include, req.exclude, req.q, req.min_rating, limit=5000
+    )
+    summary = {"JPG": 0, "RAW": 0, "VIDEO": 0, "OTHER": 0}
+    planned: List[Tuple[sqlite3.Row, Path, Path, str]] = []
+    skipped = 0
+    allowed_roots = [r.lower() for r in get_configured_roots(APP_CFG)]
 
-        for r in rows:
-            src = Path(r["path"])
-            allowed_roots = [r.lower() for r in get_configured_roots(APP_CFG)]
-            if allowed_roots and not any(str(src).lower().startswith(r) for r in allowed_roots):
-                skipped += 1
-                continue
-            bucket = _classify_bucket(r["ext"], r["primary_kind"])
-            base_dir = _resolve_date_base_dir(src, sub)
-            dest_dir = (base_dir / sub / bucket) if req.classify_by_type else (base_dir / sub)
-            if src.parent.resolve() == dest_dir.resolve() if (src.exists() and dest_dir.exists()) else (str(src.parent).lower() == str(dest_dir).lower()):
-                skipped += 1
-                continue
-            summary[bucket] = summary.get(bucket, 0) + 1
-            planned.append((r, src, dest_dir, bucket))
+    for r in rows:
+        src = Path(r["path"])
+        if allowed_roots and not any(str(src).lower().startswith(rt) for rt in allowed_roots):
+            skipped += 1
+            continue
+        bucket = _classify_bucket(r["ext"], r["primary_kind"])
+        base_dir = _resolve_date_base_dir(src, sub)
+        dest_dir = (base_dir / sub / bucket) if req.classify_by_type else (base_dir / sub)
+        if src.parent.resolve() == dest_dir.resolve() if (src.exists() and dest_dir.exists()) else (str(src.parent).lower() == str(dest_dir).lower()):
+            skipped += 1
+            continue
+        summary[bucket] = summary.get(bucket, 0) + 1
+        planned.append((r, src, dest_dir, bucket))
 
-        if req.dry_run:
-            samples = [f"{src.name} -> {dest_dir}\\{src.name}" for _, src, dest_dir, _ in planned[:8]]
-            return {
-                "dry_run": True,
-                "matched": len(rows),
-                "to_process": len(planned),
-                "skipped": skipped,
-                "buckets": summary,
-                "samples": samples,
-            }
+    if req.dry_run:
+        samples = [f"{src.name} -> {dest_dir}\\{src.name}" for _, src, dest_dir, _ in planned[:8]]
+        return {
+            "dry_run": True,
+            "matched": len(rows),
+            "to_process": len(planned),
+            "skipped": skipped,
+            "buckets": summary,
+            "samples": samples,
+        }
 
-        processed = 0
-        errors: List[str] = []
-        for r, src, dest_dir, bucket in planned:
-            if not src.exists():
-                errors.append(f"Missing: {src.name}")
-                continue
-            try:
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                dest_path = _safe_unique_dest(dest_dir, src.name)
-                src_xmp = Path(f"{src}.xmp")
-                dest_xmp = Path(f"{dest_path}.xmp")
+    processed = 0
+    errors: List[str] = []
+    for r, src, dest_dir, bucket in planned:
+        if not src.exists():
+            errors.append(f"Missing: {src.name}")
+            continue
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest_path = _safe_unique_dest(dest_dir, src.name)
+            src_xmp = Path(f"{src}.xmp")
+            dest_xmp = Path(f"{dest_path}.xmp")
 
-                if mode == "move":
-                    shutil.move(str(src), str(dest_path))
-                    if src_xmp.exists():
-                        shutil.move(str(src_xmp), str(dest_xmp))
-                    new_dir_str = str(dest_dir)
-                    new_dir_norm = _normalize_folder(new_dir_str)
-                    conn.execute(
-                        "UPDATE assets SET path = ?, filename = ?, dir_path = ?, dir_norm = ? WHERE id = ?",
-                        (str(dest_path), dest_path.name, new_dir_str, new_dir_norm, r["id"]),
-                    )
-                else:
-                    shutil.copy2(str(src), str(dest_path))
-                    if src_xmp.exists():
-                        shutil.copy2(str(src_xmp), str(dest_xmp))
-                processed += 1
-            except Exception as exc:
-                errors.append(f"{src.name}: {exc}")
-
-        if mode == "move" and processed > 0:
-            conn.commit()
-    finally:
-        conn.close()
+            if mode == "move":
+                shutil.move(str(src), str(dest_path))
+                if src_xmp.exists():
+                    shutil.move(str(src_xmp), str(dest_xmp))
+                new_dir_str = str(dest_dir)
+                new_dir_norm = _normalize_folder(new_dir_str)
+                conn.execute(
+                    "UPDATE assets SET path = ?, filename = ?, dir_path = ?, dir_norm = ? WHERE id = ?",
+                    (str(dest_path), dest_path.name, new_dir_str, new_dir_norm, r["id"]),
+                )
+                ASSET_META_CACHE.delete(r["id"])
+            else:
+                shutil.copy2(str(src), str(dest_path))
+                if src_xmp.exists():
+                    shutil.copy2(str(src_xmp), str(dest_xmp))
+            processed += 1
+        except Exception as exc:
+            errors.append(f"{src.name}: {exc}")
 
     if mode == "move" and processed > 0:
-        invalidate_caches(spaces_only=False)
-        threading.Thread(target=_warmup_caches, daemon=True).start()
+        conn.commit()
+        invalidate_caches(spaces_only=False, clear_disk_subdirs=True)
 
     return {
         "dry_run": False,
@@ -1234,17 +1686,13 @@ def api_download_zip(req: ZipDownloadRequest, background_tasks: BackgroundTasks)
     """Package selected or filtered assets into a fast ZIP_STORED archive for phone/laptop download."""
     cap = max(1, min(500, int(req.max_files)))
     conn = get_conn()
-    try:
-        rows = _query_matching_assets(
-            conn, req.asset_ids, req.space, req.folders, req.include, req.exclude, req.q, req.min_rating, limit=cap
-        )
-    finally:
-        conn.close()
+    rows = _query_matching_assets(
+        conn, req.asset_ids, req.space, req.folders, req.include, req.exclude, req.q, req.min_rating, limit=cap
+    )
 
     if not rows:
         raise HTTPException(status_code=404, detail="No matching files to download")
 
-    import os
     tmp_fd, tmp_zip = tempfile.mkstemp(prefix="mediahub_export_", suffix=".zip")
     os.close(tmp_fd)
 
@@ -1299,18 +1747,12 @@ def api_download_zip(req: ZipDownloadRequest, background_tasks: BackgroundTasks)
 
 @app.get("/preview/{asset_id}")
 def serve_preview(asset_id: int) -> FileResponse:
-    conn = get_conn()
-    try:
-        row = conn.execute(
-            "SELECT path, primary_kind, thumb_name FROM assets WHERE id = ?", (asset_id,)
-        ).fetchone()
-    finally:
-        conn.close()
-    if not row:
+    meta = _get_asset_meta_cached(asset_id)
+    if not meta:
         raise HTTPException(status_code=404, detail="Asset not found")
 
-    p = Path(row["path"])
-    if row["primary_kind"] == "photo" and p.exists():
+    p = Path(meta["path"])
+    if meta["primary_kind"] == "photo" and p.exists():
         key = hashlib.sha1(str(p).encode("utf-8")).hexdigest()[:20]
         cached_hd = PREVIEW_DIR / f"{key}.jpg"
         if not cached_hd.exists():
@@ -1322,8 +1764,8 @@ def serve_preview(asset_id: int) -> FileResponse:
                 headers={"Cache-Control": "public, max-age=604800, immutable"},
             )
 
-    if row["thumb_name"]:
-        tpath = THUMB_DIR / Path(row["thumb_name"]).name
+    if meta["thumb_name"]:
+        tpath = THUMB_DIR / Path(meta["thumb_name"]).name
         if tpath.exists():
             return FileResponse(
                 str(tpath),
@@ -1335,32 +1777,29 @@ def serve_preview(asset_id: int) -> FileResponse:
 
 @app.get("/thumb/asset/{asset_id}")
 def serve_thumb_on_demand(asset_id: int) -> FileResponse:
-    conn = get_conn()
-    try:
-        row = conn.execute("SELECT path, primary_kind, thumb_name FROM assets WHERE id = ?", (asset_id,)).fetchone()
-    finally:
-        conn.close()
-    if not row:
+    meta = _get_asset_meta_cached(asset_id)
+    if not meta:
         raise HTTPException(status_code=404, detail="Asset not found")
-    if row["thumb_name"]:
-        cached = THUMB_DIR / Path(row["thumb_name"]).name
+    if meta["thumb_name"]:
+        cached = THUMB_DIR / Path(meta["thumb_name"]).name
         if cached.exists():
             return FileResponse(
                 str(cached),
                 media_type="image/jpeg",
                 headers={"Cache-Control": "public, max-age=604800, immutable"},
             )
-    p = Path(row["path"])
+    p = Path(meta["path"])
     if not p.exists():
         raise HTTPException(status_code=404, detail="Original file offline")
-    tname = generate_thumbnail(p, row["primary_kind"])
+    tname = generate_thumbnail(p, meta["primary_kind"])
     if not tname:
         raise HTTPException(status_code=404, detail="Thumbnail unavailable")
     try:
-        conn = sqlite3.connect(str(DB_PATH), timeout=15)
+        conn = get_conn()
         conn.execute("UPDATE assets SET thumb_name = ? WHERE id = ?", (tname, asset_id))
         conn.commit()
-        conn.close()
+        meta["thumb_name"] = tname
+        ASSET_META_CACHE.set(asset_id, meta)
     except Exception:
         pass
     return FileResponse(
@@ -1385,18 +1824,14 @@ def serve_thumb(name: str) -> FileResponse:
 
 @app.get("/file/{asset_id}")
 def serve_file(asset_id: int) -> FileResponse:
-    conn = get_conn()
-    try:
-        row = conn.execute("SELECT path, filename FROM assets WHERE id = ?", (asset_id,)).fetchone()
-    finally:
-        conn.close()
-    if not row:
+    meta = _get_asset_meta_cached(asset_id)
+    if not meta:
         raise HTTPException(status_code=404, detail="Asset not found")
-    p = Path(row["path"])
+    p = Path(meta["path"])
     if not p.exists():
         raise HTTPException(status_code=404, detail="Original file offline or missing on NAS")
     mime, _ = mimetypes.guess_type(str(p))
-    return FileResponse(str(p), media_type=mime or "application/octet-stream", filename=row["filename"])
+    return FileResponse(str(p), media_type=mime or "application/octet-stream", filename=meta["filename"])
 
 
 _PWA_ICON_CACHE: Dict[int, bytes] = {}
@@ -1483,11 +1918,11 @@ def serve_icon() -> Response:
 @app.get("/", response_class=HTMLResponse)
 def index_page() -> str:
     return r"""<!DOCTYPE html>
-<html lang="zh-CN" data-palette="obsidian" data-theme="dark">
+<html lang="zh-CN" data-palette="hina" data-theme="light">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-<meta name="theme-color" id="metaThemeColor" content="#0d0f12" />
+<meta name="theme-color" id="metaThemeColor" content="#ffffff" />
 <meta name="mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-capable" content="yes" />
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -1499,8 +1934,262 @@ def index_page() -> str:
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/misans@5.0.0/lib/Normal/MiSans-Semibold.min.css" />
 <title>Hikawa MediaHub · 媒体与标签工作台</title>
 <style>
-  /* ================= DESIGN TOKENS: 4 CURATED PALETTES x DARK/LIGHT ================= */
+  /* ================= DESIGN TOKENS: HIKAWA HINA x PASTEL*PALETTES FLAT CONCEPT SKIN ================= */
   :root,
+  [data-palette="hina"][data-theme="light"] {
+    --bg:#f6fcfb; --bg-elev:#ffffff; --glass:rgba(255,255,255,.94);
+    --surface:#ffffff; --surface-hover:#e7faf6; --input:#edf9f7;
+    --border:rgba(46,196,182,.24); --border-strong:rgba(46,196,182,.42);
+    --text:#173238; --text-sub:#527279; --text-faint:#89a7ad;
+    --accent:#32c5b5; --accent-soft:rgba(50,197,181,.16); --accent-text:#0e8e81;
+    --priv:#ee6a9f; --priv-soft:rgba(238,106,159,.15); --priv-text:#c43f77;
+    --ok:#27be8b; --ok-soft:rgba(39,190,139,.14); --ok-text:#0d855c;
+    --gold:#f2bc3b; --gold-soft:rgba(242,188,59,.18); --gold-text:#a87206;
+    --danger:#ef536e; --danger-soft:rgba(239,83,110,.14);
+    --shadow:0 3px 0 rgba(50,197,181,.18);
+    --pp-pink:#ee5f9b; --pp-mint:#4ddcc8; --pp-gold:#f7d266; --pp-green:#8ad97b; --pp-lav:#b8a8f8;
+    --card-min:132px; --radius:15px; --radius-sm:10px;
+    --ease-out:cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out:cubic-bezier(0.77, 0, 0.175, 1);
+    --ease-drawer:cubic-bezier(0.32, 0.72, 0, 1);
+  }
+  [data-palette="hina"][data-theme="dark"] {
+    --bg:#0a1418; --bg-elev:#101e24; --glass:rgba(16,30,36,.92);
+    --surface:#14252c; --surface-hover:#1c333c; --input:#0e1b20;
+    --border:rgba(77,220,200,.22); --border-strong:rgba(77,220,200,.40);
+    --text:#eefaf9; --text-sub:#96bcc1; --text-faint:#60868c;
+    --accent:#4ddcc8; --accent-soft:rgba(77,220,200,.18); --accent-text:#85f3e5;
+    --priv:#f483b0; --priv-soft:rgba(244,131,176,.18); --priv-text:#fbbad4;
+    --ok:#43d99f; --ok-soft:rgba(67,217,159,.16); --ok-text:#7ef0c2;
+    --gold:#f7d266; --gold-soft:rgba(247,210,102,.17); --gold-text:#fde68a;
+    --danger:#fb7185; --danger-soft:rgba(251,113,133,.16);
+    --shadow:0 3px 0 rgba(0,0,0,.42);
+    --pp-pink:#f47bb0; --pp-mint:#4ddcc8; --pp-gold:#f7d266; --pp-green:#8ad97b; --pp-lav:#b8a8f8;
+    --card-min:132px; --radius:15px; --radius-sm:10px;
+  }
+
+  /* Pastel*Palettes x Hikawa Hina Multi-Layered Backdrop:
+     Top/Bottom Polka-Dot Bands + Center 45deg Mint/Pink Candy Diagonal Stripes + 5-Member Ribbon */
+  [data-palette="hina"][data-theme="light"] header,
+  [data-palette="hina"][data-theme="light"] .bm-strip,
+  [data-palette="hina"][data-theme="light"] .sidebar,
+  [data-palette="hina"][data-theme="light"] .batch-bar {
+    background-color:#ffffff;
+    background-image:
+      radial-gradient(rgba(238,95,155,.17) 1.5px, transparent 1.7px),
+      radial-gradient(rgba(77,220,200,.21) 1.5px, transparent 1.7px);
+    background-size:18px 18px;
+    background-position:0 0, 9px 9px;
+  }
+  [data-palette="hina"][data-theme="dark"] header,
+  [data-palette="hina"][data-theme="dark"] .bm-strip,
+  [data-palette="hina"][data-theme="dark"] .sidebar,
+  [data-palette="hina"][data-theme="dark"] .batch-bar {
+    background-color:#101e24;
+    background-image:
+      radial-gradient(rgba(244,123,176,.13) 1.3px, transparent 1.6px),
+      radial-gradient(rgba(77,220,200,.16) 1.3px, transparent 1.6px);
+    background-size:18px 18px;
+    background-position:0 0, 9px 9px;
+  }
+
+  /* 5-Member Pastel*Palettes Segmented Ribbon on Top of Header (Aya / Hina / Chisato / Maya / Eve) */
+  [data-palette="hina"] header {
+    border-top:4px solid transparent;
+    border-image:linear-gradient(90deg,
+      #ff88b8 0% 20%,
+      #4ddcc8 20% 40%,
+      #f7d266 40% 60%,
+      #8ad97b 60% 80%,
+      #b8a8f8 80% 100%) 1;
+    border-bottom:1.5px solid rgba(238,95,155,.22);
+  }
+  [data-palette="hina"] .bm-strip,
+  [data-palette="hina"] .status-bar {
+    border-bottom:1.5px dashed rgba(50,197,181,.26);
+  }
+  [data-palette="hina"] .crumb-bar,
+  [data-palette="hina"] .fs-toolbar {
+    background:var(--glass);
+    backdrop-filter:blur(10px);
+    -webkit-backdrop-filter:blur(10px);
+  }
+
+  /* Center Stage 45deg Diagonal Candy Stripes (Alternating Hina Mint & Pastel*Palettes Pink + Ambient Blooms) */
+  [data-palette="hina"][data-theme="light"] body,
+  [data-palette="hina"][data-theme="light"] .main-stage {
+    background-color:#f6fcfb;
+    background-image:
+      radial-gradient(circle at 8% 12%, rgba(77,220,200,.18) 0%, transparent 42%),
+      radial-gradient(circle at 92% 88%, rgba(255,136,184,.16) 0%, transparent 44%),
+      radial-gradient(circle at 88% 16%, rgba(184,168,248,.11) 0%, transparent 35%),
+      repeating-linear-gradient(
+        -45deg,
+        transparent 0px,
+        transparent 22px,
+        rgba(77,220,200,.115) 22px,
+        rgba(77,220,200,.115) 44px,
+        transparent 44px,
+        transparent 66px,
+        rgba(255,142,188,.095) 66px,
+        rgba(255,142,188,.095) 88px
+      );
+    background-attachment:local;
+  }
+  [data-palette="hina"][data-theme="dark"] body,
+  [data-palette="hina"][data-theme="dark"] .main-stage {
+    background-color:#0a1418;
+    background-image:
+      radial-gradient(circle at 10% 14%, rgba(77,220,200,.12) 0%, transparent 44%),
+      radial-gradient(circle at 90% 86%, rgba(244,123,176,.10) 0%, transparent 44%),
+      radial-gradient(circle at 86% 18%, rgba(184,168,248,.07) 0%, transparent 36%),
+      repeating-linear-gradient(
+        -45deg,
+        transparent 0px,
+        transparent 22px,
+        rgba(77,220,200,.062) 22px,
+        rgba(77,220,200,.062) 44px,
+        transparent 44px,
+        transparent 66px,
+        rgba(244,123,176,.050) 66px,
+        rgba(244,123,176,.050) 88px
+      );
+    background-attachment:local;
+  }
+
+  [data-palette="hina"] .space-seg,
+  [data-palette="hina"] .mode-switch,
+  [data-palette="hina"] .view-btns,
+  [data-palette="hina"] .fs-kind-pills {
+    border:1.5px solid var(--border);
+    box-shadow:0 2px 0 rgba(50,197,181,.08);
+  }
+  [data-palette="hina"] .seg-btn.active-shoot,
+  [data-palette="hina"] .mode-btn.on,
+  [data-palette="hina"] .btn.primary {
+    box-shadow:0 2.5px 0 rgba(14,142,129,.28);
+    font-weight:600;
+  }
+  [data-palette="hina"][data-theme="dark"] .seg-btn.active-shoot,
+  [data-palette="hina"][data-theme="dark"] .mode-btn.on,
+  [data-palette="hina"][data-theme="dark"] .btn.primary {
+    color:#072422;
+  }
+  [data-palette="hina"] .seg-btn.active-priv {
+    box-shadow:0 2.5px 0 rgba(196,63,119,.28);
+  }
+  [data-palette="hina"][data-theme="dark"] .seg-btn.active-priv {
+    color:#2b0917;
+  }
+  [data-palette="hina"] .btn,
+  [data-palette="hina"] .crumb-item,
+  [data-palette="hina"] .bm-chip,
+  [data-palette="hina"] .pill,
+  [data-palette="hina"] select.ctrl-select {
+    border-width:1.5px;
+    box-shadow:0 1.5px 0 rgba(50,197,181,.10);
+  }
+  [data-palette="hina"] .vbtn.on,
+  [data-palette="hina"] .fs-kind-btn.on {
+    background:var(--bg-elev);
+    color:var(--accent-text);
+    box-shadow:0 1.5px 0 var(--border);
+    font-weight:600;
+  }
+  [data-palette="hina"] .card,
+  [data-palette="hina"] .folder-card {
+    border-width:1.5px;
+    border-radius:15px;
+    box-shadow:0 3px 0 rgba(50,197,181,.20);
+  }
+  [data-palette="hina"] .card.selected,
+  [data-palette="hina"] .folder-card.selected {
+    border-color:var(--pp-pink);
+    box-shadow:0 0 0 3px rgba(238,95,155,.22), 0 3px 0 rgba(238,95,155,.30);
+  }
+  [data-palette="hina"] .badge {
+    background:rgba(15,44,47,.82);
+    border:1px solid rgba(77,220,200,.42);
+    color:#b2f7ee;
+  }
+  [data-palette="hina"] .folder-badge {
+    background:rgba(15,44,47,.84);
+    border:1px solid rgba(247,210,102,.50);
+    color:#fde68a;
+  }
+  [data-palette="hina"] .fs-mobile-fab {
+    background:linear-gradient(135deg, #45d8c5 0%, #2ec4b6 65%, #f076a8 100%);
+    color:#ffffff;
+    border:2.5px solid #ffffff;
+    box-shadow:0 4px 0 rgba(14,142,129,.28), 0 10px 22px rgba(50,197,181,.32);
+  }
+  [data-palette="hina"] .fs-action-sheet,
+  [data-palette="hina"] .modal-box,
+  [data-palette="hina"] .fs-ctx-menu {
+    border-width:1.5px;
+    box-shadow:0 5px 0 rgba(50,197,181,.16), 0 18px 42px rgba(15,44,47,.20);
+  }
+  [data-palette="hina"] .ico { filter:none; }
+
+  /* Pastel*Palettes Interactive Sidebar Brand Card (Click to Toggle Dark/Light Ripple!) */
+  .hina-brand-banner {
+    display:none; align-items:center; justify-content:space-between; gap:8px;
+    padding:9px 11px; margin-bottom:12px; border-radius:14px; cursor:pointer;
+    border:1.5px solid rgba(77,220,200,.40);
+    background:
+      repeating-linear-gradient(-45deg, transparent 0 10px, rgba(77,220,200,.10) 10px 20px, transparent 20px 30px, rgba(255,142,188,.08) 30px 40px),
+      var(--bg-elev);
+    box-shadow:0 2.5px 0 rgba(50,197,181,.16);
+    transition:transform .14s ease, border-color .14s ease;
+  }
+  .hina-brand-banner:hover { border-color:var(--pp-pink); transform:translateY(-1px); }
+  .hina-brand-banner:active { transform:scale(.98); }
+  [data-palette="hina"] .hina-brand-banner { display:flex; }
+
+  /* Header Theme Button Morph: Show Official 6-Petal PasuPare Flower When Hina Skin Is Active */
+  .ico-theme-hina { display:none !important; }
+  [data-palette="hina"] .ico-theme-default { display:none !important; }
+  [data-palette="hina"] .ico-theme-hina { display:inline-block !important; width:23px !important; height:23px !important; }
+
+  /* Functional Back-to-Top Flower Button (Zero Space at Top, Appears Only When Deeply Scrolled!) */
+  .hina-top-btn {
+    position:fixed; z-index:31;
+    left:16px; bottom:max(22px, calc(env(safe-area-inset-bottom) + 16px));
+    width:46px; height:46px; border-radius:50%; padding:0;
+    background:var(--bg-elev); border:1.5px solid var(--border-strong);
+    box-shadow:0 3px 0 rgba(50,197,181,.20), 0 8px 22px rgba(0,0,0,.18);
+    display:flex; align-items:center; justify-content:center; cursor:pointer;
+    opacity:0; transform:translateY(16px) scale(.86); pointer-events:none;
+    transition:opacity .22s ease, transform .24s cubic-bezier(.19,1,.22,1);
+  }
+  .hina-top-btn.show { opacity:1; transform:translateY(0) scale(1); pointer-events:auto; }
+  .hina-top-btn:active { transform:scale(.9); }
+  .hina-top-btn.spinning svg { animation:hinaPetalSpin .55s cubic-bezier(.22,1,.36,1); }
+  @keyframes hinaPetalSpin { from { transform:rotate(0deg); } to { transform:rotate(180deg); } }
+  body.in-select-mode .hina-top-btn { opacity:0 !important; pointer-events:none !important; }
+  @media (min-width: 960px) {
+    .hina-top-btn { left:auto; right:24px; bottom:24px; }
+  }
+
+  /* Zero-Overlap Gallery End-of-List Sign-Off Footer (Hina Skin Only) */
+  .hina-gallery-footer {
+    display:none; flex-direction:column; align-items:center; justify-content:center;
+    gap:6px; padding:18px 16px 28px; opacity:.88; user-select:none;
+  }
+  [data-palette="hina"] .hina-gallery-footer { display:flex; }
+
+  .hina-five-dots { display:inline-flex; align-items:center; gap:4px; }
+  .hina-five-dots i { width:7px; height:7px; border-radius:50%; display:inline-block; }
+
+  .palette-card.featured {
+    grid-column:1 / -1;
+    border-width:1.5px;
+    border-color:rgba(77,220,200,.45);
+    background:
+      repeating-linear-gradient(-45deg, transparent 0 12px, rgba(77,220,200,.11) 12px 24px, transparent 24px 36px, rgba(255,142,188,.09) 36px 48px),
+      var(--bg-elev);
+  }
+
   [data-palette="obsidian"][data-theme="dark"] {
     --bg:#0d0f12; --bg-elev:#14171c; --glass:rgba(19,22,27,.82);
     --surface:#1a1e25; --surface-hover:#222731; --input:#101318;
@@ -1664,9 +2353,11 @@ def index_page() -> str:
   .seg-btn {
     background:transparent; color:var(--text-sub); border:none;
     border-radius:999px; min-height:36px; padding:7px 12px; font-size:13.5px; font-weight:600;
-    cursor:pointer; white-space:nowrap; transition:all .16s ease;
+    cursor:pointer; white-space:nowrap;
+    transition:transform 140ms var(--ease-out), background-color 160ms var(--ease-out), color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
     display:inline-flex; align-items:center; gap:4px;
   }
+  .seg-btn:active { transform:scale(.97); }
   .seg-btn.active-shoot { background:var(--accent); color:#fff; box-shadow:0 2px 10px rgba(0,0,0,.22); }
   .seg-btn.active-priv { background:var(--priv); color:#fff; box-shadow:0 2px 10px rgba(0,0,0,.22); }
 
@@ -1674,7 +2365,7 @@ def index_page() -> str:
   .search-input {
     width:100%; min-width:0; min-height:40px; background:var(--input); border:1px solid var(--border);
     color:var(--text); border-radius:999px; padding:8px 14px; font-size:14px;
-    outline:none; transition:border-color .16s, box-shadow .16s;
+    outline:none; transition:border-color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
   }
   .search-input:focus { border-color:var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
 
@@ -1683,15 +2374,19 @@ def index_page() -> str:
     border-radius:999px; min-height:38px; padding:8px 13px; font-size:13.5px; font-weight:500;
     cursor:pointer; white-space:nowrap; flex-shrink:0;
     display:inline-flex; align-items:center; justify-content:center; gap:5px;
-    transition:all .15s ease;
+    transition:transform 140ms var(--ease-out), background-color 150ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out);
   }
-  .btn:hover { background:var(--surface-hover); border-color:var(--border-strong); }
-  .btn:active { transform:scale(.96); }
+  @media (hover: hover) and (pointer: fine) {
+    .btn:hover { background:var(--surface-hover); border-color:var(--border-strong); }
+  }
+  .btn:active { transform:scale(.97); }
   .btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
   .btn.primary:hover { filter:brightness(1.08); }
   .btn.active { background:var(--accent-soft); border-color:var(--accent); color:var(--accent-text); }
   .btn.folder-active { background:var(--ok-soft); border-color:var(--ok); color:var(--ok-text); }
   .btn.gold { background:var(--gold-soft); border-color:var(--gold); color:var(--gold-text); }
+  .btn.danger { background:var(--danger-soft); border-color:var(--danger); color:var(--danger); }
+  .btn.danger:hover { background:var(--danger); color:#fff; }
   .btn.icon-only {
     width:38px; height:38px; min-height:38px; padding:0;
     border-radius:50%; font-size:16px; line-height:1;
@@ -1714,10 +2409,14 @@ def index_page() -> str:
     display:inline-flex; align-items:center; gap:5px; max-width:calc(100% - 12px); min-height:32px;
     padding:5px 12px; border-radius:999px; font-size:12.5px; font-weight:500;
     background:var(--surface); border:1px solid var(--border); color:var(--text);
-    cursor:pointer; transition:all .15s; min-width:0;
+    cursor:pointer; min-width:0;
+    transition:transform 140ms var(--ease-out), border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
   }
+  .bm-chip:active { transform:scale(.97); }
   .bm-chip-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:200px; }
-  .bm-chip:hover { border-color:var(--gold); background:var(--gold-soft); color:var(--gold-text); }
+  @media (hover: hover) and (pointer: fine) {
+    .bm-chip:hover { border-color:var(--gold); background:var(--gold-soft); color:var(--gold-text); }
+  }
   .bm-chip.active { border-color:var(--gold); background:var(--gold-soft); color:var(--gold-text); }
   .bm-chip .bm-x { font-size:14px; color:var(--text-faint); margin-left:2px; padding:0 3px; flex-shrink:0; }
   .bm-chip .bm-x:hover { color:var(--danger); }
@@ -1725,7 +2424,9 @@ def index_page() -> str:
     flex-shrink:0; min-height:32px; padding:5px 12px; border-radius:999px; font-size:12.5px; font-weight:600;
     background:var(--gold-soft); border:1px dashed var(--gold); color:var(--gold-text);
     cursor:pointer; white-space:nowrap;
+    transition:transform 140ms var(--ease-out);
   }
+  .bm-add-chip:active { transform:scale(.97); }
 
   /* ================= WORKSPACE SHELL ================= */
   .workspace { display:flex; flex-direction:column; }
@@ -1743,24 +2444,35 @@ def index_page() -> str:
   .pill {
     font-size:13px; min-height:32px; padding:5px 12px; border-radius:999px;
     background:var(--surface); border:1px solid var(--border); color:var(--text);
-    cursor:pointer; user-select:none; transition:all .12s;
+    cursor:pointer; user-select:none;
+    transition:transform 130ms var(--ease-out), background-color 120ms ease, border-color 120ms ease;
     display:inline-flex; align-items:center;
   }
-  .pill:hover { border-color:var(--border-strong); background:var(--surface-hover); }
+  .pill:active { transform:scale(.97); }
+  @media (hover: hover) and (pointer: fine) {
+    .pill:hover { border-color:var(--border-strong); background:var(--surface-hover); }
+  }
   .pill.inc { background:var(--accent); border-color:var(--accent); color:#fff; }
   .pill.exc { background:var(--danger); border-color:var(--danger); color:#fff; text-decoration:line-through; }
 
-  /* Collapsible Multi-level Time Tree */
+  /* Collapsible Multi-level Time Tree (Smooth CSS Grid Accordion) */
   .time-tree { display:flex; flex-direction:column; gap:5px; }
   .time-year-node { border:1px solid var(--border); border-radius:10px; background:var(--surface); padding:5px 8px; }
   .time-year-row { display:flex; align-items:center; gap:6px; }
   .tree-arrow {
     width:22px; height:22px; display:inline-flex; align-items:center; justify-content:center;
     border-radius:6px; color:var(--text-sub); cursor:pointer; font-size:12px; user-select:none;
+    transition:transform 200ms var(--ease-out), background-color 140ms ease, color 140ms ease;
   }
+  .tree-arrow.open { transform:rotate(90deg); color:var(--accent-text); }
   .tree-arrow:hover { background:var(--surface-hover); color:var(--text); }
-  .time-months { display:none; flex-wrap:wrap; gap:5px; padding:7px 0 3px 24px; }
-  .time-months.open { display:flex; }
+  .time-months-wrap {
+    display:grid; grid-template-rows:0fr; opacity:0;
+    transition:grid-template-rows 220ms var(--ease-out), opacity 180ms var(--ease-out);
+  }
+  .time-months-wrap.open { grid-template-rows:1fr; opacity:1; }
+  .time-months-inner { overflow:hidden; }
+  .time-months { display:flex; flex-wrap:wrap; gap:5px; padding:7px 0 3px 24px; }
 
   .bm-box-desktop { display:none; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border); }
   .bm-item {
@@ -1812,8 +2524,10 @@ def index_page() -> str:
   .mode-btn {
     background:transparent; color:var(--text-sub); border:none; border-radius:999px;
     min-height:28px; padding:4px 10px; font-size:12px; font-weight:600; cursor:pointer;
-    display:inline-flex; align-items:center; gap:4px; white-space:nowrap; transition:all .15s;
+    display:inline-flex; align-items:center; gap:4px; white-space:nowrap;
+    transition:transform 140ms var(--ease-out), background-color 160ms var(--ease-out), color 160ms var(--ease-out);
   }
+  .mode-btn:active { transform:scale(.97); }
   .mode-btn.on { background:var(--accent); color:#fff; box-shadow:0 2px 8px rgba(0,0,0,.18); }
 
   .crumb-bar {
@@ -1826,8 +2540,12 @@ def index_page() -> str:
     background:var(--surface); border:1px solid var(--border); color:var(--text);
     border-radius:999px; padding:4px 11px; font-size:12px; font-weight:500;
     cursor:pointer; max-width:200px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    transition:transform 140ms var(--ease-out), border-color 150ms var(--ease-out), color 150ms var(--ease-out);
   }
-  .crumb-item:hover { border-color:var(--accent); color:var(--accent-text); }
+  .crumb-item:active { transform:scale(.97); }
+  @media (hover: hover) and (pointer: fine) {
+    .crumb-item:hover { border-color:var(--accent); color:var(--accent-text); }
+  }
   .crumb-item.curr { background:var(--accent-soft); border-color:var(--accent); color:var(--accent-text); font-weight:600; }
   .crumb-sep { color:var(--text-faint); font-size:13px; user-select:none; }
 
@@ -1870,7 +2588,9 @@ def index_page() -> str:
     contain:layout style paint;
     content-visibility:auto;
     contain-intrinsic-size:180px 210px;
+    transition:transform 140ms var(--ease-out);
   }
+  .card:active { transform:scale(.982); }
   .card.selected { border:2px solid var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
   .thumb-wrap {
     width:100%; aspect-ratio:4/3; background:var(--input);
@@ -1910,26 +2630,69 @@ def index_page() -> str:
 
   .load-more-wrap { text-align:center; padding:14px 0 28px; }
 
-  /* ================= BATCH BAR ================= */
+  /* ================= BATCH BAR (SPATIAL EDGE SLIDE) ================= */
   .batch-bar {
     position:fixed; bottom:0; left:0; right:0; background:var(--glass);
     backdrop-filter:blur(18px); border-top:1px solid var(--border);
-    padding:10px 14px; display:none; gap:8px; align-items:center; z-index:35; flex-wrap:wrap;
+    padding:10px 14px; display:flex; gap:8px; align-items:center; z-index:35; flex-wrap:wrap;
+    visibility:hidden; opacity:0; pointer-events:none;
+    transform:translate3d(0, 100%, 0);
+    transition:transform 220ms var(--ease-drawer), opacity 180ms var(--ease-out), visibility 0s linear 220ms;
   }
-  .batch-bar.show { display:flex; }
+  .batch-bar.show {
+    visibility:visible; opacity:1; pointer-events:auto;
+    transform:translate3d(0, 0, 0);
+    transition:transform 260ms var(--ease-drawer), opacity 200ms var(--ease-out), visibility 0s linear 0s;
+  }
   .batch-bar input { flex:1; min-width:150px; }
 
-  /* ================= MODALS ================= */
+  /* ================= MODALS (INTERRUPTIBLE GPU RETARGETING) ================= */
   .modal {
     position:fixed; inset:0; background:rgba(0,0,0,.62); backdrop-filter:blur(6px);
-    z-index:60; display:none; align-items:center; justify-content:center; padding:14px;
+    z-index:60; display:flex; align-items:center; justify-content:center; padding:14px;
+    visibility:hidden; opacity:0; pointer-events:none;
+    transition:opacity 190ms var(--ease-out), visibility 0s linear 190ms;
   }
-  .modal.show { display:flex; }
+  .modal.show {
+    visibility:visible; opacity:1; pointer-events:auto;
+    transition:opacity 220ms var(--ease-out), visibility 0s linear 0s;
+  }
   .modal-box {
     background:var(--bg-elev); border:1px solid var(--border-strong); border-radius:22px;
     max-width:600px; width:100%; max-height:88vh; overflow-y:auto; padding:18px;
     box-shadow:var(--shadow);
+    transform:translate3d(0, 8px, 0) scale(0.96); opacity:0;
+    transition:transform 190ms var(--ease-out), opacity 170ms var(--ease-out);
+    will-change:transform, opacity;
   }
+  .modal.show .modal-box {
+    transform:translate3d(0, 0, 0) scale(1); opacity:1;
+    transition:transform 240ms var(--ease-out), opacity 200ms var(--ease-out);
+  }
+
+  /* Hold-to-Confirm clip-path Guard for Irreversible Permanent Delete */
+  .hold-confirm-btn {
+    position:relative; overflow:hidden; user-select:none; -webkit-user-select:none;
+    touch-action:none;
+  }
+  .hold-confirm-btn .hold-fill {
+    position:absolute; inset:0; background:#b91c1c; color:#ffffff;
+    display:inline-flex; align-items:center; justify-content:center; gap:5px;
+    font-weight:600; pointer-events:none;
+    clip-path:inset(0 100% 0 0);
+    transition:clip-path 200ms var(--ease-out);
+  }
+  .hold-confirm-btn.holding { transform:scale(.97); border-color:#b91c1c; }
+  .hold-confirm-btn.holding .hold-fill {
+    clip-path:inset(0 0 0 0);
+    transition:clip-path 1400ms linear;
+  }
+  .hold-hint {
+    font-size:11.5px; color:var(--danger); margin-top:-6px; margin-bottom:10px;
+    min-height:16px; opacity:0; transform:translateY(-3px);
+    transition:opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+  }
+  .hold-hint.show { opacity:1; transform:translateY(0); }
   .folder-list {
     max-height:50vh; overflow-y:auto; border:1px solid var(--border);
     border-radius:10px; background:var(--input); margin:10px 0;
@@ -1955,9 +2718,13 @@ def index_page() -> str:
   .theme-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; margin:12px 0; }
   .palette-card {
     border:1.5px solid var(--border); border-radius:12px; padding:11px;
-    background:var(--surface); cursor:pointer; transition:all .15s; text-align:left;
+    background:var(--surface); cursor:pointer; text-align:left;
+    transition:transform 140ms var(--ease-out), border-color 150ms var(--ease-out), background-color 150ms var(--ease-out);
   }
-  .palette-card:hover { border-color:var(--border-strong); }
+  .palette-card:active { transform:scale(.97); }
+  @media (hover: hover) and (pointer: fine) {
+    .palette-card:hover { border-color:var(--border-strong); }
+  }
   .palette-card.active { border-color:var(--accent); background:var(--accent-soft); }
   .swatch-row { display:flex; gap:5px; margin-bottom:7px; }
   .swatch { width:18px; height:18px; border-radius:99px; border:1px solid rgba(128,128,128,.3); }
@@ -2225,8 +2992,264 @@ def index_page() -> str:
   .lb-sheet.open { transform:translateY(0); }
   .lb-stars { display:flex; gap:8px; font-size:24px; cursor:pointer; margin:8px 0; }
 
+  /* ================= v1.1 FOLDER VIEW CRUD (PC + MOBILE ADAPTIVE) ================= */
+  .crumb-bar {
+    flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; -webkit-overflow-scrolling:touch;
+  }
+  .crumb-bar::-webkit-scrollbar { display:none; }
+  .crumb-item { flex-shrink:0; transition:border-color .15s, background .15s, transform .12s; }
+  .crumb-item.drop-target-active {
+    border-color:var(--accent) !important; background:var(--accent-soft) !important;
+    box-shadow:0 0 0 3px var(--accent-soft); transform:scale(1.04);
+  }
+  .fs-toolbar {
+    display:none; align-items:center; gap:6px; flex-wrap:nowrap; width:100%;
+    overflow-x:auto; scrollbar-width:none; -webkit-overflow-scrolling:touch;
+    padding:7px max(12px, env(safe-area-inset-left));
+    background:var(--bg-elev); border-bottom:1px solid var(--border);
+  }
+  .fs-toolbar::-webkit-scrollbar { display:none; }
+  .fs-toolbar.show { display:flex; }
+  .fs-toolbar-desktop-acts { display:none; align-items:center; gap:6px; flex-shrink:0; }
+  .fs-kind-pills {
+    display:inline-flex; background:var(--input); border:1px solid var(--border);
+    border-radius:999px; padding:2px; gap:1px; flex-shrink:0;
+  }
+  .fs-kind-btn {
+    background:transparent; color:var(--text-sub); border:none; border-radius:999px;
+    min-height:26px; padding:3px 8px; font-size:11.5px; font-weight:500; cursor:pointer; white-space:nowrap;
+  }
+  .fs-kind-btn.on { background:var(--surface); color:var(--text); box-shadow:0 1px 4px rgba(0,0,0,.18); }
+  .fs-refresh-btn {
+    margin-left:auto; flex-shrink:0; width:30px; height:30px; min-height:30px; padding:0;
+    border-radius:50%;
+  }
+  .fs-refresh-label { display:none; }
+  @media (min-width: 960px) {
+    .fs-kind-btn { padding:3px 10px; font-size:12px; }
+    .fs-refresh-btn { width:auto; padding:3px 11px; border-radius:999px; }
+    .fs-refresh-label { display:inline; }
+  }
+
+  .folder-card.selected { border:2px solid var(--accent); box-shadow:0 0 0 3px var(--accent-soft); }
+  .folder-card.drop-target-active, tr.drop-target-active {
+    border:2px dashed var(--accent) !important; background:var(--accent-soft) !important;
+    box-shadow:0 0 0 4px var(--accent-soft); transform:scale(1.02);
+  }
+  .folder-card.cut-dim, .card.cut-dim, tr.cut-dim { opacity:.46; }
+
+  .card-more-btn {
+    position:absolute; top:6px; right:6px; z-index:4;
+    width:32px; height:32px; border-radius:50%;
+    background:rgba(12,14,18,.68); backdrop-filter:blur(6px);
+    border:1px solid rgba(255,255,255,.18); color:#fff;
+    font-size:16px; line-height:1; cursor:pointer;
+    display:inline-flex; align-items:center; justify-content:center;
+    transition:opacity .15s, transform .12s, background .15s;
+  }
+  .card-more-btn:active { transform:scale(.9); }
+  .card-sel-dot {
+    position:absolute; top:6px; left:6px; z-index:5;
+    width:24px; height:24px; border-radius:50%;
+    background:rgba(12,14,18,.65); border:1.5px solid rgba(255,255,255,.55);
+    color:transparent; font-size:13px; font-weight:700;
+    display:none; align-items:center; justify-content:center; cursor:pointer;
+  }
+  .card.selected .card-sel-dot, .folder-card.selected .card-sel-dot {
+    display:inline-flex; background:var(--accent); border-color:var(--accent); color:#fff;
+  }
+  body.in-select-mode .card-sel-dot { display:inline-flex; }
+  @media (hover: hover) and (pointer: fine) {
+    .card-more-btn { opacity:0; }
+    .card:hover .card-more-btn, .folder-card:hover .card-more-btn, .card-more-btn:focus { opacity:1; }
+    .card:hover .card-sel-dot, .folder-card:hover .card-sel-dot { display:inline-flex; }
+    .card-more-btn:hover { background:rgba(12,14,18,.9); }
+  }
+  .list-more-btn {
+    background:transparent; border:1px solid transparent; color:var(--text-sub);
+    width:32px; height:32px; border-radius:50%; cursor:pointer; font-size:16px;
+    display:inline-flex; align-items:center; justify-content:center;
+  }
+  .list-more-btn:hover { background:var(--surface-hover); color:var(--text); }
+
+  /* Desktop Right-Click Context Menu (Trigger-Anchored Bloom) */
+  .fs-ctx-menu {
+    position:fixed; z-index:160; min-width:210px; max-width:270px;
+    background:var(--bg-elev); border:1px solid var(--border-strong);
+    border-radius:14px; padding:6px; box-shadow:0 16px 46px rgba(0,0,0,.48);
+    display:flex; flex-direction:column; gap:2px;
+    visibility:hidden; opacity:0; pointer-events:none;
+    transform:scale(0.95);
+    transition:opacity 130ms var(--ease-out), transform 140ms var(--ease-out), visibility 0s linear 140ms;
+    will-change:transform, opacity;
+  }
+  .fs-ctx-menu.show {
+    visibility:visible; opacity:1; pointer-events:auto;
+    transform:scale(1);
+    transition:opacity 150ms var(--ease-out), transform 170ms var(--ease-out), visibility 0s linear 0s;
+  }
+  .fs-ctx-item {
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
+    width:100%; background:transparent; border:none; border-radius:9px;
+    padding:8px 11px; font-size:13px; color:var(--text); cursor:pointer; text-align:left;
+    transition:background-color 120ms ease, transform 120ms var(--ease-out);
+  }
+  .fs-ctx-item:active { transform:scale(.98); }
+  .fs-ctx-item:hover { background:var(--surface-hover); }
+  .fs-ctx-item.danger { color:var(--danger); }
+  .fs-ctx-item.danger:hover { background:var(--danger-soft); }
+  .fs-ctx-kbd { font-size:11px; color:var(--text-faint); font-family:monospace; }
+  .fs-ctx-sep { height:1px; background:var(--border); margin:4px 6px; }
+
+  /* Mobile Native-Style Bottom Action Sheet (Vaul-Grade Gesture & Bidirectional Drawer) */
+  .fs-sheet-backdrop {
+    position:fixed; inset:0; z-index:150; background:rgba(0,0,0,.55);
+    backdrop-filter:blur(4px); display:flex; align-items:flex-end; justify-content:center;
+    visibility:hidden; opacity:0; pointer-events:none;
+    transition:opacity 240ms var(--ease-drawer), visibility 0s linear 240ms;
+  }
+  .fs-sheet-backdrop.show {
+    visibility:visible; opacity:1; pointer-events:auto;
+    transition:opacity 280ms var(--ease-drawer), visibility 0s linear 0s;
+  }
+  .fs-action-sheet {
+    width:100%; max-width:520px; background:var(--bg-elev);
+    border-top:1px solid var(--border-strong); border-radius:22px 22px 0 0;
+    padding:10px 14px max(18px, env(safe-area-inset-bottom));
+    box-shadow:0 -14px 44px rgba(0,0,0,.5);
+    max-height:82dvh; overflow-y:auto; overscroll-behavior:contain;
+    transform:translate3d(0, 100%, 0);
+    transition:transform 240ms var(--ease-drawer);
+    will-change:transform;
+  }
+  .fs-sheet-backdrop.show .fs-action-sheet {
+    transform:translate3d(0, 0, 0);
+    transition:transform 320ms var(--ease-drawer);
+  }
+  .fs-sheet-backdrop.dragging,
+  .fs-sheet-backdrop.dragging .fs-action-sheet { transition:none !important; }
+  .fs-sheet-handle { width:40px; height:4px; border-radius:99px; background:var(--border-strong); margin:0 auto 12px; }
+  .fs-sheet-head {
+    display:flex; align-items:center; gap:10px; padding:4px 6px 12px;
+    border-bottom:1px solid var(--border); margin-bottom:8px;
+  }
+  .fs-sheet-row {
+    width:100%; min-height:48px; padding:10px 12px; border:none; border-radius:12px;
+    background:transparent; color:var(--text); font-size:14.5px; font-weight:500;
+    display:flex; align-items:center; gap:12px; cursor:pointer; text-align:left;
+    transition:background-color 120ms ease, transform 130ms var(--ease-out);
+  }
+  .fs-sheet-row:active { background:var(--surface-hover); transform:scale(.985); }
+  @media (hover: hover) and (pointer: fine) {
+    .fs-sheet-row:hover { background:var(--surface-hover); }
+  }
+  .fs-sheet-row.danger { color:var(--danger); }
+
+  /* Mobile Bottom-Right Floating Action Button (+) */
+  .fs-mobile-fab {
+    position:fixed; right:18px; bottom:max(22px, calc(env(safe-area-inset-bottom) + 16px));
+    z-index:32; width:56px; height:56px; border-radius:50%;
+    background:var(--accent); color:#fff; border:none;
+    font-size:28px; font-weight:400; line-height:1;
+    box-shadow:0 8px 26px rgba(0,0,0,.42); cursor:pointer;
+    display:flex; align-items:center; justify-content:center;
+    visibility:hidden; opacity:0; pointer-events:none;
+    transform:translate3d(0, 14px, 0) scale(0.86);
+    transition:opacity 180ms var(--ease-out), transform 200ms var(--ease-out), filter 160ms ease, visibility 0s linear 200ms;
+  }
+  .fs-mobile-fab.show {
+    visibility:visible; opacity:1; pointer-events:auto;
+    transform:translate3d(0, 0, 0) scale(1);
+    transition:opacity 200ms var(--ease-out), transform 220ms var(--ease-out), filter 160ms ease, visibility 0s linear 0s;
+  }
+  .fs-mobile-fab:active { transform:translate3d(0, 0, 0) scale(.92); }
+
+  /* Floating Clipboard Paste Banner */
+  .fs-clip-banner {
+    position:fixed; left:50%;
+    bottom:max(22px, calc(env(safe-area-inset-bottom) + 16px));
+    z-index:34; max-width:calc(100vw - 28px);
+    background:var(--bg-elev); border:1px solid var(--accent);
+    box-shadow:0 10px 30px rgba(0,0,0,.45); border-radius:999px;
+    padding:6px 8px 6px 14px; display:flex; align-items:center; gap:8px; font-size:12.5px;
+    visibility:hidden; opacity:0; pointer-events:none;
+    transform:translate3d(-50%, 22px, 0) scale(0.96);
+    transition:opacity 180ms var(--ease-out), transform 200ms var(--ease-out), visibility 0s linear 200ms;
+  }
+  .fs-clip-banner.show {
+    visibility:visible; opacity:1; pointer-events:auto;
+    transform:translate3d(-50%, 0, 0) scale(1);
+    transition:opacity 200ms var(--ease-out), transform 240ms var(--ease-out), visibility 0s linear 0s;
+  }
+
+  /* Drag-and-Drop External Upload Overlay */
+  .fs-drop-overlay {
+    position:fixed; inset:0; z-index:140; display:flex;
+    align-items:center; justify-content:center;
+    background:rgba(13,15,18,.78); backdrop-filter:blur(8px);
+    pointer-events:none; visibility:hidden; opacity:0;
+    transition:opacity 160ms var(--ease-out), visibility 0s linear 160ms;
+  }
+  .fs-drop-overlay.show {
+    visibility:visible; opacity:1;
+    transition:opacity 180ms var(--ease-out), visibility 0s linear 0s;
+  }
+  .fs-drop-box {
+    border:2.5px dashed var(--accent); border-radius:24px;
+    padding:36px 44px; text-align:center; background:var(--bg-elev);
+    box-shadow:var(--shadow); max-width:440px;
+    transform:scale(0.96);
+    transition:transform 200ms var(--ease-out);
+  }
+  .fs-drop-overlay.show .fs-drop-box { transform:scale(1); }
+
+  /* Upload Progress Banner */
+  .fs-upload-banner {
+    position:fixed; right:16px; bottom:max(86px, calc(env(safe-area-inset-bottom) + 78px));
+    z-index:145; width:min(340px, calc(100vw - 32px));
+    background:var(--bg-elev); border:1px solid var(--border-strong); border-radius:16px;
+    padding:12px 14px; box-shadow:var(--shadow); display:block;
+    visibility:hidden; opacity:0; pointer-events:none;
+    transform:translate3d(0, 16px, 0) scale(0.97);
+    transition:opacity 180ms var(--ease-out), transform 200ms var(--ease-out), visibility 0s linear 200ms;
+  }
+  .fs-upload-banner.show {
+    visibility:visible; opacity:1; pointer-events:auto;
+    transform:translate3d(0, 0, 0) scale(1);
+    transition:opacity 200ms var(--ease-out), transform 240ms var(--ease-out), visibility 0s linear 0s;
+  }
+  .fs-upload-bar-bg { height:6px; background:var(--input); border-radius:99px; overflow:hidden; margin-top:8px; }
+  .fs-upload-bar-fill { height:100%; width:0%; background:var(--accent); transition:width 150ms linear; }
+
+  /* Global Non-Blocking Toast with 1-Click Undo */
+  .global-toast {
+    position:fixed; left:50%; transform:translate3d(-50%, 16px, 0) scale(0.97);
+    bottom:max(24px, calc(env(safe-area-inset-bottom) + 18px));
+    z-index:180; max-width:calc(100vw - 28px);
+    background:rgba(20,24,31,.94); color:#fff; backdrop-filter:blur(12px);
+    border:1px solid rgba(255,255,255,.16); border-radius:999px;
+    padding:8px 14px; font-size:13px; font-weight:500;
+    display:flex; align-items:center; gap:10px;
+    box-shadow:0 12px 34px rgba(0,0,0,.48);
+    opacity:0; pointer-events:none;
+    transition:opacity 180ms var(--ease-out), transform 190ms var(--ease-out);
+  }
+  .global-toast.show {
+    opacity:1; pointer-events:auto;
+    transform:translate3d(-50%, 0, 0) scale(1);
+    transition:opacity 200ms var(--ease-out), transform 220ms var(--ease-out);
+  }
+  .global-toast-undo {
+    background:var(--accent); color:#fff; border:none; border-radius:999px;
+    padding:4px 12px; font-size:12px; font-weight:600; cursor:pointer;
+    transition:transform 140ms var(--ease-out), filter 140ms ease;
+  }
+  .global-toast-undo:active { transform:scale(.95); }
+
   /* ================= DESKTOP WIDESCREEN (>= 960px) ================= */
   @media (min-width: 960px) {
+    .fs-toolbar-desktop-acts { display:inline-flex; }
+    .fs-mobile-fab { display:none !important; }
     :root { --card-min: 148px; }
     body { overflow:hidden; display:flex; flex-direction:column; }
     header {
@@ -2262,6 +3285,33 @@ def index_page() -> str:
   @media (min-width: 1500px) {
     .sidebar { width:348px; }
     .batch-bar { left:348px; }
+  }
+
+  /* ================= ACCESSIBILITY: GENTLER (NOT ZERO) REDUCED-MOTION FALLBACK ================= */
+  @media (prefers-reduced-motion: reduce) {
+    .modal-box, .fs-ctx-menu, .fs-drop-box, .fs-upload-banner, .fs-mobile-fab, .hina-top-btn {
+      transform:none !important;
+      transition:opacity 140ms ease, visibility 0s linear 140ms !important;
+    }
+    .modal.show .modal-box, .fs-ctx-menu.show, .fs-drop-overlay.show .fs-drop-box,
+    .fs-upload-banner.show, .fs-mobile-fab.show, .hina-top-btn.show {
+      transition:opacity 140ms ease, visibility 0s linear 0s !important;
+    }
+    .batch-bar, .fs-action-sheet {
+      transform:none !important;
+      transition:opacity 140ms ease !important;
+    }
+    .fs-clip-banner, .global-toast {
+      transform:translateX(-50%) !important;
+      transition:opacity 140ms ease !important;
+    }
+    .btn:active, .seg-btn:active, .mode-btn:active, .pill:active, .card:active, .folder-card:active,
+    .bm-chip:active, .crumb-item:active, .palette-card:active {
+      transform:none !important;
+    }
+    .hina-top-btn.spinning svg { animation:none !important; }
+    .time-months-wrap { transition:opacity 140ms ease !important; }
+    .tree-arrow { transition:none !important; }
   }
 </style>
 </head>
@@ -2443,6 +3493,138 @@ def index_page() -> str:
     <path d="M7 3.5h10a4.5 4.5 0 0 1 4.2 3H2.8A4.5 4.5 0 0 1 7 3.5z" fill="#FFFFFF" opacity=".24"/>
     <text x="12" y="16.4" text-anchor="middle" font-size="13.5" font-weight="800" fill="#FFFFFF" font-family="MiSans,sans-serif">R</text>
   </symbol>
+
+  <!-- v1.1 Google Material Origami CRUD Icons (100% Unified Flat-Layered Style) -->
+  <!-- New Folder (Warm Amber Origami Folder + Material Green Plus Badge) -->
+  <symbol id="ic-folder-plus" viewBox="0 0 24 24">
+    <path d="M2.5 6.2A2.2 2.2 0 0 1 4.7 4h4.5l2.1 2.2h7.9a2.2 2.2 0 0 1 2.2 2.2v9.2a2.2 2.2 0 0 1-2.2 2.2H4.7a2.2 2.2 0 0 1-2.2-2.2V6.2z" fill="#F29900"/>
+    <path d="M2.5 9.4A1.8 1.8 0 0 1 4.3 7.6h15.2a1.8 1.8 0 0 1 1.8 1.8v8.2a2.2 2.2 0 0 1-2.2 2.2H4.7a2.2 2.2 0 0 1-2.2-2.2V9.4z" fill="#FBBC04"/>
+    <path d="M4.3 7.6h15.2a1.8 1.8 0 0 1 1.8 1.1H2.5a1.8 1.8 0 0 1 1.8-1.1z" fill="#FFF8E1" opacity=".55"/>
+    <circle cx="17.4" cy="16.8" r="4.6" fill="#34A853"/>
+    <path d="M17.4 14.5v4.6M15.1 16.8h4.6" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round"/>
+  </symbol>
+
+  <!-- Upload File (Material Google Blue Origami Arrow + Tray) -->
+  <symbol id="ic-upload" viewBox="0 0 24 24">
+    <rect x="3.5" y="17.2" width="17" height="2.8" rx="1.4" fill="#90CAF9"/>
+    <path d="M12 3.4l5.6 5.8h-3.6v6.2h-4V9.2H6.4L12 3.4z" fill="#4285F4"/>
+    <path d="M12 3.4l5.6 5.8h-3.6v6.2H12V3.4z" fill="#1967D2" opacity=".32"/>
+  </symbol>
+
+  <!-- New Text / Note (Material Folded Document Sheet + Dog-Ear) -->
+  <symbol id="ic-note" viewBox="0 0 24 24">
+    <path d="M5.5 3h9.2L19.5 7.8V19a2 2 0 0 1-2 2h-12a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" fill="#4285F4"/>
+    <path d="M14.7 3v3.3A1.5 1.5 0 0 0 16.2 7.8h3.3L14.7 3z" fill="#A8C7FA"/>
+    <rect x="8" y="10.8" width="8" height="1.7" rx=".85" fill="#FFFFFF"/>
+    <rect x="8" y="14.2" width="6.2" height="1.7" rx=".85" fill="#E8F0FE"/>
+  </symbol>
+
+  <!-- Select All (Material Teal/Blue Layered Check Box) -->
+  <symbol id="ic-select-all" viewBox="0 0 24 24">
+    <rect x="3.5" y="3.5" width="17" height="17" rx="4" fill="#26A69A"/>
+    <path d="M12 3.5h4.5a4 4 0 0 1 4 4v9a4 4 0 0 1-4 4H12v-17z" fill="#00796B" opacity=".26"/>
+    <path d="M7.8 12.2l2.8 2.8 5.8-6.1" fill="none" stroke="#FFFFFF" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+
+  <!-- Refresh (Material Two-Tone Sync Arrows) -->
+  <symbol id="ic-refresh" viewBox="0 0 24 24">
+    <path d="M12 4.5a7.5 7.5 0 0 1 6.7 4.2l1.6-1.1-.6 4.7-4.4-1.7 1.5-1A5.2 5.2 0 0 0 7.1 10H4.7A7.5 7.5 0 0 1 12 4.5z" fill="#4285F4"/>
+    <path d="M12 19.5a7.5 7.5 0 0 1-6.7-4.2l-1.6 1.1.6-4.7 4.4 1.7-1.5 1a5.2 5.2 0 0 0 9.7-.4h2.4a7.5 7.5 0 0 1-7.3 5.5z" fill="#34A853"/>
+  </symbol>
+
+  <!-- Rename / Edit (Material Origami Pencil) -->
+  <symbol id="ic-edit" viewBox="0 0 24 24">
+    <path d="M4 16.5L15.6 4.9a1.8 1.8 0 0 1 2.5 0l1 1a1.8 1.8 0 0 1 0 2.5L7.5 20H4v-3.5z" fill="#FBBC04"/>
+    <path d="M14.2 6.3l3.5 3.5 1.4-1.4a1.8 1.8 0 0 0 0-2.5l-1-1a1.8 1.8 0 0 0-2.5 0l-1.4 1.4z" fill="#EA4335"/>
+    <path d="M4 16.5L7.5 20H4v-3.5z" fill="#F29900"/>
+    <path d="M7.5 20l10.2-10.2-1.8-1.8L5.7 18.2 7.5 20z" fill="#E37400" opacity=".25"/>
+  </symbol>
+
+  <!-- Cut (Material Origami Scissors) -->
+  <symbol id="ic-cut" viewBox="0 0 24 24">
+    <circle cx="7.2" cy="7.2" r="2.8" fill="none" stroke="#7E57C2" stroke-width="2.2"/>
+    <circle cx="7.2" cy="16.8" r="2.8" fill="none" stroke="#AB47BC" stroke-width="2.2"/>
+    <path d="M9.6 8.8L19.5 17.5" stroke="#5E35B1" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M9.6 15.2L19.5 6.5" stroke="#9C27B0" stroke-width="2.2" stroke-linecap="round"/>
+  </symbol>
+
+  <!-- Copy (Material Dual Layered Origami Sheets) -->
+  <symbol id="ic-copy" viewBox="0 0 24 24">
+    <rect x="4" y="6.5" width="11.5" height="14" rx="2" fill="#90CAF9"/>
+    <rect x="8.5" y="3.5" width="11.5" height="14" rx="2" fill="#4285F4"/>
+    <path d="M14.2 3.5h3.8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-3.8v-14z" fill="#1967D2" opacity=".28"/>
+    <rect x="11" y="7.8" width="6.5" height="1.5" rx=".75" fill="#FFFFFF"/>
+    <rect x="11" y="11" width="4.8" height="1.5" rx=".75" fill="#E8F0FE"/>
+  </symbol>
+
+  <!-- Paste (Material Clipboard + Folded Sheet) -->
+  <symbol id="ic-paste" viewBox="0 0 24 24">
+    <rect x="4.5" y="5" width="15" height="16.5" rx="2.4" fill="#34A853"/>
+    <rect x="7" y="8" width="10" height="11" rx="1.2" fill="#FFFFFF"/>
+    <rect x="8.5" y="2.8" width="7" height="3.8" rx="1.6" fill="#FBBC04"/>
+    <rect x="9.2" y="11" width="5.6" height="1.6" rx=".8" fill="#81C784"/>
+    <rect x="9.2" y="14.2" width="4.2" height="1.6" rx=".8" fill="#A5D6A7"/>
+  </symbol>
+
+  <!-- Move To Folder (Amber Folder + Blue Right Arrow) -->
+  <symbol id="ic-move" viewBox="0 0 24 24">
+    <path d="M2.5 6.4A2.2 2.2 0 0 1 4.7 4.2h4.4l2 2.1h8.2a2.2 2.2 0 0 1 2.2 2.2v9a2.2 2.2 0 0 1-2.2 2.2H4.7a2.2 2.2 0 0 1-2.2-2.2V6.4z" fill="#F29900"/>
+    <path d="M2.5 9.4h19v8.1a2.2 2.2 0 0 1-2.2 2.2H4.7a2.2 2.2 0 0 1-2.2-2.2V9.4z" fill="#FBBC04"/>
+    <path d="M12.2 11l4 3.4-4 3.4v-2.1H8.2v-2.6h4V11z" fill="#1A73E8"/>
+  </symbol>
+
+  <!-- Trash / Delete (Material Coral-Red Origami Bin) -->
+  <symbol id="ic-trash" viewBox="0 0 24 24">
+    <path d="M5 7h14l-1.1 12.2a2 2 0 0 1-2 1.8H8.1a2 2 0 0 1-2-1.8L5 7z" fill="#EA4335"/>
+    <path d="M12 7h7l-1.1 12.2a2 2 0 0 1-2 1.8H12V7z" fill="#B31412" opacity=".28"/>
+    <rect x="3.5" y="4.8" width="17" height="2.4" rx="1.2" fill="#F28B82"/>
+    <rect x="9" y="2.8" width="6" height="2.2" rx="1" fill="#EA4335"/>
+    <rect x="9.2" y="10.2" width="1.6" height="7.2" rx=".8" fill="#FFFFFF" opacity=".85"/>
+    <rect x="13.2" y="10.2" width="1.6" height="7.2" rx=".8" fill="#FFFFFF" opacity=".85"/>
+  </symbol>
+
+  <!-- Open / Preview (Material Blue Eye / Window) -->
+  <symbol id="ic-open" viewBox="0 0 24 24">
+    <path d="M2.2 12C4.2 7.8 7.8 5.5 12 5.5s7.8 2.3 9.8 6.5c-2 4.2-5.6 6.5-9.8 6.5S4.2 16.2 2.2 12z" fill="#4285F4"/>
+    <circle cx="12" cy="12" r="4" fill="#FFFFFF"/>
+    <circle cx="12" cy="12" r="2.2" fill="#1967D2"/>
+  </symbol>
+
+  <!-- Pixel-Accurate Official Pastel*Palettes 6-Petal Mint Flower Emblem -->
+  <symbol id="ic-hina" viewBox="-6 -6 112 112">
+    <g fill="none" stroke="#75DAC3" stroke-width="11.5" stroke-linejoin="round">
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(60 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(120 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(180 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(240 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(300 50 50)"/>
+    </g>
+    <g fill="none" stroke="#FFFFFF" stroke-width="8.5" stroke-linejoin="round">
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(60 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(120 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(180 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(240 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(300 50 50)"/>
+    </g>
+    <g fill="#3CD9B1" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round">
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(60 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(120 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(180 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(240 50 50)"/>
+      <path d="M50 47C43.5 34 37.2 21.5 38.5 13.8C39.7 6.8 44.6 3.5 50 3.5C55.4 3.5 60.3 6.8 61.5 13.8C62.8 21.5 56.5 34 50 47Z" transform="rotate(300 50 50)"/>
+    </g>
+    <circle cx="50" cy="50" r="3.1" fill="#FFFFFF"/>
+  </symbol>
+
+  <!-- Pixel-Accurate Traced Pastel*Palettes Official Script Logo -->
+  <symbol id="ic-pp-logo" viewBox="-10 -10 282 137">
+    <path d="M68.0 2.0Q76.2 2.0 83.8 2.2Q91.4 2.4 95.2 3.2Q99.1 4.1 101.0 5.2Q102.9 6.2 103.9 7.2Q104.9 8.1 105.2 9.6Q105.5 11.1 105.4 13.2Q105.3 15.4 104.3 17.2Q103.2 19.1 100.2 21.6Q97.1 24.1 93.1 25.4Q89.1 26.6 81.6 27.6Q74.1 28.7 69.6 36.1Q65.0 43.6 62.0 46.1Q59.0 48.6 57.2 49.2Q55.4 49.7 52.2 49.9Q48.9 50.0 46.2 49.1Q43.4 48.1 41.7 46.8Q40.0 45.5 38.7 43.8Q37.5 42.0 36.9 40.2Q36.4 38.4 36.5 37.2Q36.6 36.1 37.7 34.8Q38.8 33.5 40.2 33.1Q41.6 32.8 43.3 33.9Q45.0 35.0 45.7 36.8Q46.4 38.6 45.9 40.5Q45.3 42.4 45.7 43.2Q46.2 44.1 47.4 44.4Q48.6 44.7 50.4 44.3Q52.1 43.8 54.0 42.4Q56.0 40.9 57.6 38.7Q59.1 36.6 61.5 32.0Q63.8 27.4 64.6 24.8Q65.4 22.1 64.9 22.0Q64.5 21.9 62.4 23.6Q60.4 25.3 58.4 26.4Q56.3 27.5 53.7 27.6Q51.1 27.7 49.0 27.1Q47.0 26.6 44.6 24.1Q42.2 21.6 41.7 20.5Q41.3 19.4 41.4 16.7Q41.5 14.0 42.5 12.0Q43.5 10.0 46.2 7.5Q48.8 5.0 51.7 4.0Q54.6 2.9 57.2 2.5Q59.9 2.0 68.0 2.0Z M234.6 11.3Q236.3 9.0 238.4 9.1Q240.4 9.2 241.1 10.4Q241.8 11.6 240.3 15.9Q238.7 20.1 235.4 26.7Q232.0 33.3 231.1 35.8Q230.2 38.4 230.3 38.7Q230.5 39.0 233.8 39.3Q237.1 39.5 237.8 40.2Q238.6 40.9 238.7 42.3Q238.8 43.6 237.2 45.5Q235.5 47.5 231.6 48.8Q227.6 50.2 225.6 50.3Q223.6 50.5 222.2 49.8Q220.9 49.2 220.2 48.3Q219.5 47.5 219.4 45.2Q219.4 42.9 226.2 28.3Q233.0 13.7 234.6 11.3Z M175.1 18.0Q179.0 15.5 180.8 15.5Q182.7 15.5 182.9 16.9Q183.1 18.3 185.1 18.3Q187.1 18.2 188.1 18.6Q189.0 19.0 189.7 19.8Q190.4 20.6 190.5 22.1Q190.6 23.5 189.3 25.0Q188.0 26.5 185.7 27.0Q183.5 27.5 181.9 27.0Q180.4 26.5 179.2 27.0Q178.0 27.5 176.4 30.2Q174.7 32.9 173.9 35.8Q173.2 38.6 173.6 39.0Q174.1 39.3 176.1 39.2Q178.1 39.1 179.0 39.6Q180.0 40.1 180.5 41.5Q181.0 42.9 180.5 44.2Q179.9 45.5 178.2 46.8Q176.6 48.2 174.7 48.8Q172.9 49.4 170.3 49.9Q167.6 50.5 166.3 50.2Q165.0 50.0 163.5 49.0Q162.0 48.0 161.8 46.4Q161.6 44.9 165.0 36.5Q168.4 28.1 166.3 27.1Q164.2 26.1 163.9 25.3Q163.6 24.6 164.3 23.9Q165.1 23.1 168.2 21.8Q171.3 20.6 175.1 18.0Z M113.7 20.6Q117.9 20.0 121.2 20.1Q124.4 20.2 125.2 20.6Q126.0 21.0 126.4 21.7Q126.9 22.4 123.9 28.7Q121.0 35.0 120.7 36.5Q120.5 38.1 124.2 38.8Q127.9 39.4 129.4 38.2Q131.0 37.0 132.5 37.0Q134.0 37.0 135.3 38.5Q136.5 40.0 136.7 42.3Q136.9 44.6 138.0 45.2Q139.1 45.8 141.4 45.8Q143.6 45.7 145.0 45.2Q146.4 44.7 147.1 44.0Q147.8 43.4 148.0 42.2Q148.3 41.1 147.7 40.3Q147.1 39.5 143.7 37.6Q140.4 35.8 138.5 34.0Q136.6 32.2 136.1 30.6Q135.7 29.1 136.3 26.8Q137.0 24.5 139.6 22.9Q142.1 21.4 145.3 20.7Q148.5 20.0 150.2 20.1Q151.9 20.3 155.2 21.6Q158.5 22.9 159.6 24.0Q160.7 25.1 161.1 26.6Q161.6 28.1 161.1 29.6Q160.7 31.1 159.6 31.8Q158.6 32.6 157.5 32.6Q156.4 32.7 155.0 31.8Q153.5 31.0 153.0 28.7Q152.5 26.5 151.8 25.8Q151.1 25.1 148.6 25.6Q146.0 26.0 145.2 27.1Q144.4 28.1 144.8 29.6Q145.2 31.1 148.4 32.7Q151.6 34.3 154.0 36.4Q156.3 38.6 156.8 40.5Q157.3 42.4 156.4 44.6Q155.4 46.8 152.5 48.3Q149.6 49.9 145.6 50.6Q141.6 51.3 137.8 50.5Q133.9 49.7 131.0 47.1Q128.1 44.5 126.2 46.0Q124.4 47.5 119.9 48.9Q115.4 50.4 114.4 50.3Q113.4 50.3 110.9 49.1Q108.5 48.0 105.9 48.9Q103.4 49.7 101.5 49.9Q99.6 50.1 98.4 49.9Q97.1 49.8 95.4 48.9Q93.6 48.0 92.5 45.8Q91.4 43.6 91.4 41.6Q91.4 39.6 91.9 38.0Q92.4 36.4 93.9 33.7Q95.5 31.0 98.5 28.0Q101.5 25.0 103.2 24.0Q105.0 22.9 107.2 22.1Q109.4 21.3 113.7 20.6Z M202.5 21.6Q205.2 21.0 209.1 20.8Q213.1 20.6 215.2 21.3Q217.3 22.0 218.2 23.0Q219.1 23.9 219.4 25.4Q219.7 26.9 219.1 28.9Q218.4 30.9 216.1 32.7Q213.8 34.4 215.2 35.9Q216.6 37.4 216.5 39.4Q216.3 41.4 214.9 43.2Q213.5 45.0 208.7 47.4Q203.9 49.8 201.5 50.3Q199.1 50.7 195.6 50.0Q192.1 49.3 190.1 47.7Q188.0 46.1 187.1 44.3Q186.2 42.6 186.1 41.3Q185.9 39.9 186.7 37.3Q187.4 34.6 188.9 32.3Q190.3 29.9 192.6 27.6Q194.9 25.3 197.4 23.8Q199.9 22.2 202.5 21.6Z M19.9 67.1Q22.7 66.5 34.6 66.3Q46.4 66.0 53.9 66.7Q61.4 67.4 65.2 69.2Q68.9 71.0 70.0 74.0Q71.0 77.0 70.3 79.0Q69.5 81.0 67.8 83.4Q66.1 85.7 60.6 88.1Q55.1 90.6 47.1 91.8Q39.1 92.9 38.3 93.7Q37.4 94.5 34.8 99.8Q32.1 105.1 29.8 107.6Q27.5 110.1 25.5 111.4Q23.4 112.7 20.4 113.5Q17.4 114.3 15.9 114.2Q14.4 114.2 12.0 113.5Q9.6 112.9 7.3 111.5Q5.0 110.1 3.6 107.9Q2.3 105.6 2.0 102.8Q1.8 99.9 3.0 98.5Q4.3 97.0 5.9 97.2Q7.6 97.3 8.9 98.4Q10.3 99.4 10.8 100.8Q11.3 102.1 10.7 104.2Q10.2 106.4 10.4 106.9Q10.5 107.4 12.0 108.0Q13.4 108.6 15.5 108.1Q17.6 107.5 20.9 104.2Q24.2 100.9 26.9 95.2Q29.5 89.5 30.1 87.3Q30.6 85.1 32.0 83.5Q33.5 81.8 35.3 77.8Q37.1 73.9 37.2 72.6Q37.2 71.4 35.9 71.0Q34.6 70.6 29.2 71.2Q23.9 71.7 21.0 73.4Q18.0 75.0 16.3 77.8Q14.5 80.5 14.9 83.1Q15.2 85.6 16.3 86.2Q17.4 86.9 18.4 86.7Q19.5 86.5 19.9 85.8Q20.4 85.1 20.1 83.8Q19.8 82.4 20.5 80.7Q21.1 79.1 22.1 78.3Q23.1 77.6 24.5 77.2Q25.9 76.9 27.0 77.2Q28.2 77.5 29.0 78.3Q29.8 79.1 30.1 81.7Q30.4 84.4 29.2 85.9Q27.9 87.3 24.8 89.3Q21.6 91.2 17.3 91.4Q13.0 91.5 10.8 89.6Q8.7 87.6 7.8 86.3Q7.0 85.0 6.5 83.3Q6.0 81.5 6.3 79.4Q6.6 77.4 7.8 75.2Q9.0 73.0 10.7 71.5Q12.4 70.0 14.7 68.9Q17.1 67.8 19.9 67.1Z M110.4 72.2Q111.9 71.0 113.7 71.3Q115.5 71.6 115.8 73.2Q116.2 74.9 114.5 79.2Q112.8 83.6 109.4 90.2Q106.0 96.9 105.8 98.4Q105.6 99.9 106.0 100.4Q106.5 101.0 108.4 101.2Q110.4 101.4 112.1 102.3Q113.9 103.2 115.3 99.7Q116.7 96.1 118.8 93.3Q121.0 90.4 125.1 87.4Q129.1 84.4 134.6 83.4Q140.1 82.5 142.7 83.1Q145.4 83.7 147.9 85.5Q150.4 87.4 151.8 86.4Q153.1 85.4 156.3 84.2Q159.5 83.0 163.7 80.2Q167.9 77.5 168.8 78.1Q169.6 78.6 169.5 81.3Q169.3 84.1 170.7 84.8Q172.1 85.5 176.1 84.6Q180.1 83.6 184.8 80.5Q189.4 77.4 190.2 77.3Q190.9 77.2 191.6 77.6Q192.4 78.1 192.9 79.1Q193.4 80.2 195.6 80.4Q197.9 80.6 199.0 81.3Q200.1 82.0 200.6 85.2Q201.0 88.5 206.7 85.9Q212.4 83.4 216.1 83.0Q219.9 82.7 222.3 83.1Q224.7 83.5 226.4 84.7Q228.1 86.0 228.6 87.7Q229.0 89.4 228.0 91.2Q227.1 93.0 225.5 94.5Q224.0 96.0 224.0 96.8Q223.9 97.5 225.3 98.8Q226.6 100.1 229.0 99.0Q231.4 97.9 232.9 98.4Q234.5 99.0 235.3 100.0Q236.1 100.9 236.1 103.5Q236.2 106.1 237.1 106.8Q238.1 107.5 241.1 107.0Q244.1 106.5 245.2 105.7Q246.3 104.9 246.7 103.9Q247.1 102.9 241.0 98.4Q235.0 94.0 234.3 91.7Q233.6 89.4 235.0 87.2Q236.4 85.0 239.7 83.5Q243.0 82.0 247.2 82.0Q251.3 82.0 254.6 83.5Q257.9 85.1 258.4 86.0Q259.0 87.0 259.2 88.8Q259.3 90.6 258.7 92.1Q258.1 93.5 256.7 94.0Q255.4 94.4 254.2 93.9Q253.1 93.3 252.3 92.4Q251.6 91.5 250.8 89.0Q250.0 86.5 247.6 86.8Q245.1 87.1 244.2 87.7Q243.2 88.4 242.9 89.3Q242.6 90.1 242.9 91.0Q243.2 91.9 247.8 94.7Q252.3 97.4 253.9 99.7Q255.6 102.0 255.8 102.8Q256.0 103.6 255.2 105.3Q254.5 107.1 253.3 108.3Q252.0 109.6 248.0 110.8Q243.9 112.0 238.6 111.8Q233.4 111.5 230.9 109.8Q228.4 108.0 227.2 105.8Q226.1 103.6 223.6 106.3Q221.0 109.0 217.2 110.4Q213.4 111.8 209.4 112.1Q205.4 112.4 202.7 111.7Q200.0 111.0 198.8 110.3Q197.5 109.5 196.6 108.5Q195.7 107.4 195.3 105.4Q194.9 103.4 195.6 100.1Q196.4 96.9 198.0 94.6Q199.7 92.4 200.1 91.1Q200.5 89.8 199.9 89.5Q199.4 89.1 194.6 88.9Q189.9 88.7 188.7 89.5Q187.5 90.3 185.3 95.3Q183.1 100.4 183.5 100.8Q183.9 101.2 185.9 101.2Q187.9 101.2 188.9 101.7Q190.0 102.1 190.6 103.4Q191.2 104.6 191.1 105.8Q191.0 107.0 189.7 108.2Q188.5 109.5 183.8 110.8Q179.1 112.2 177.1 112.1Q175.0 112.0 172.9 110.2Q170.8 108.4 174.3 100.2Q177.8 92.1 178.0 90.9Q178.3 89.6 177.3 89.2Q176.4 88.8 174.4 89.2Q172.4 89.6 170.0 89.5Q167.6 89.4 166.6 90.0Q165.5 90.6 163.9 93.3Q162.2 96.1 161.6 98.3Q161.0 100.5 161.4 100.9Q161.9 101.3 163.5 101.3Q165.1 101.2 166.8 101.8Q168.5 102.5 168.9 103.4Q169.3 104.4 169.2 106.2Q169.0 108.0 168.3 108.6Q167.6 109.2 163.6 110.4Q159.6 111.7 156.4 111.9Q153.1 112.2 151.8 111.6Q150.6 111.0 150.0 110.0Q149.5 109.0 150.2 106.2Q150.9 103.4 153.9 96.9Q157.0 90.5 156.3 89.8Q155.6 89.1 152.3 89.5Q149.0 89.9 148.0 91.6Q147.0 93.4 145.3 95.0Q143.7 96.6 144.8 98.6Q145.9 100.6 145.8 102.1Q145.7 103.6 143.4 106.2Q141.1 108.7 139.2 109.2Q137.4 109.7 135.9 110.6Q134.3 111.5 131.2 112.0Q128.1 112.4 125.8 112.2Q123.6 112.0 120.5 110.8Q117.4 109.6 115.8 107.8Q114.1 106.0 112.4 107.6Q110.6 109.2 106.1 110.8Q101.6 112.4 98.9 112.1Q96.1 111.8 94.1 110.4Q92.1 109.1 90.0 110.0Q87.9 111.0 84.5 111.5Q81.1 112.1 79.2 112.0Q77.4 111.9 75.2 111.0Q73.1 110.1 70.2 111.1Q67.4 112.1 65.1 112.2Q62.9 112.3 61.5 111.8Q60.1 111.4 58.7 110.0Q57.4 108.6 56.9 107.1Q56.5 105.6 56.6 104.0Q56.7 102.4 58.2 98.6Q59.8 94.9 63.2 90.7Q66.5 86.5 73.1 84.6Q79.6 82.8 83.4 82.5Q87.1 82.2 89.3 82.6Q91.5 83.0 92.0 83.8Q92.5 84.6 92.2 85.7Q92.0 86.9 91.0 88.2Q90.0 89.5 87.7 94.7Q85.5 99.9 85.9 100.4Q86.3 101.0 88.7 101.2Q91.1 101.4 92.8 102.3Q94.5 103.1 95.5 102.0Q96.5 100.9 102.7 87.2Q108.9 73.4 110.4 72.2Z M139.3 63.9C136.6 59.6 135.9 55.7 139.3 54.1C142.7 55.7 142.0 59.6 139.3 63.9ZM140.7 64.7C143.1 60.2 146.1 57.6 149.2 59.8C149.5 63.6 145.8 64.9 140.7 64.7ZM140.7 66.3C145.8 66.1 149.5 67.4 149.2 71.2C146.1 73.4 143.1 70.8 140.7 66.3ZM139.3 67.1C142.0 71.4 142.7 75.3 139.3 76.9C135.9 75.3 136.6 71.4 139.3 67.1ZM137.9 66.3C135.5 70.8 132.5 73.4 129.4 71.2C129.1 67.4 132.8 66.1 137.9 66.3ZM137.9 64.7C132.8 64.9 129.1 63.6 129.4 59.8C132.5 57.6 135.5 60.2 137.9 64.7Z" fill="#F8CAE0" stroke="#F8CAE0" stroke-width="14" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M68.0 2.0Q76.2 2.0 83.8 2.2Q91.4 2.4 95.2 3.2Q99.1 4.1 101.0 5.2Q102.9 6.2 103.9 7.2Q104.9 8.1 105.2 9.6Q105.5 11.1 105.4 13.2Q105.3 15.4 104.3 17.2Q103.2 19.1 100.2 21.6Q97.1 24.1 93.1 25.4Q89.1 26.6 81.6 27.6Q74.1 28.7 69.6 36.1Q65.0 43.6 62.0 46.1Q59.0 48.6 57.2 49.2Q55.4 49.7 52.2 49.9Q48.9 50.0 46.2 49.1Q43.4 48.1 41.7 46.8Q40.0 45.5 38.7 43.8Q37.5 42.0 36.9 40.2Q36.4 38.4 36.5 37.2Q36.6 36.1 37.7 34.8Q38.8 33.5 40.2 33.1Q41.6 32.8 43.3 33.9Q45.0 35.0 45.7 36.8Q46.4 38.6 45.9 40.5Q45.3 42.4 45.7 43.2Q46.2 44.1 47.4 44.4Q48.6 44.7 50.4 44.3Q52.1 43.8 54.0 42.4Q56.0 40.9 57.6 38.7Q59.1 36.6 61.5 32.0Q63.8 27.4 64.6 24.8Q65.4 22.1 64.9 22.0Q64.5 21.9 62.4 23.6Q60.4 25.3 58.4 26.4Q56.3 27.5 53.7 27.6Q51.1 27.7 49.0 27.1Q47.0 26.6 44.6 24.1Q42.2 21.6 41.7 20.5Q41.3 19.4 41.4 16.7Q41.5 14.0 42.5 12.0Q43.5 10.0 46.2 7.5Q48.8 5.0 51.7 4.0Q54.6 2.9 57.2 2.5Q59.9 2.0 68.0 2.0Z M234.6 11.3Q236.3 9.0 238.4 9.1Q240.4 9.2 241.1 10.4Q241.8 11.6 240.3 15.9Q238.7 20.1 235.4 26.7Q232.0 33.3 231.1 35.8Q230.2 38.4 230.3 38.7Q230.5 39.0 233.8 39.3Q237.1 39.5 237.8 40.2Q238.6 40.9 238.7 42.3Q238.8 43.6 237.2 45.5Q235.5 47.5 231.6 48.8Q227.6 50.2 225.6 50.3Q223.6 50.5 222.2 49.8Q220.9 49.2 220.2 48.3Q219.5 47.5 219.4 45.2Q219.4 42.9 226.2 28.3Q233.0 13.7 234.6 11.3Z M175.1 18.0Q179.0 15.5 180.8 15.5Q182.7 15.5 182.9 16.9Q183.1 18.3 185.1 18.3Q187.1 18.2 188.1 18.6Q189.0 19.0 189.7 19.8Q190.4 20.6 190.5 22.1Q190.6 23.5 189.3 25.0Q188.0 26.5 185.7 27.0Q183.5 27.5 181.9 27.0Q180.4 26.5 179.2 27.0Q178.0 27.5 176.4 30.2Q174.7 32.9 173.9 35.8Q173.2 38.6 173.6 39.0Q174.1 39.3 176.1 39.2Q178.1 39.1 179.0 39.6Q180.0 40.1 180.5 41.5Q181.0 42.9 180.5 44.2Q179.9 45.5 178.2 46.8Q176.6 48.2 174.7 48.8Q172.9 49.4 170.3 49.9Q167.6 50.5 166.3 50.2Q165.0 50.0 163.5 49.0Q162.0 48.0 161.8 46.4Q161.6 44.9 165.0 36.5Q168.4 28.1 166.3 27.1Q164.2 26.1 163.9 25.3Q163.6 24.6 164.3 23.9Q165.1 23.1 168.2 21.8Q171.3 20.6 175.1 18.0Z M113.7 20.6Q117.9 20.0 121.2 20.1Q124.4 20.2 125.2 20.6Q126.0 21.0 126.4 21.7Q126.9 22.4 123.9 28.7Q121.0 35.0 120.7 36.5Q120.5 38.1 124.2 38.8Q127.9 39.4 129.4 38.2Q131.0 37.0 132.5 37.0Q134.0 37.0 135.3 38.5Q136.5 40.0 136.7 42.3Q136.9 44.6 138.0 45.2Q139.1 45.8 141.4 45.8Q143.6 45.7 145.0 45.2Q146.4 44.7 147.1 44.0Q147.8 43.4 148.0 42.2Q148.3 41.1 147.7 40.3Q147.1 39.5 143.7 37.6Q140.4 35.8 138.5 34.0Q136.6 32.2 136.1 30.6Q135.7 29.1 136.3 26.8Q137.0 24.5 139.6 22.9Q142.1 21.4 145.3 20.7Q148.5 20.0 150.2 20.1Q151.9 20.3 155.2 21.6Q158.5 22.9 159.6 24.0Q160.7 25.1 161.1 26.6Q161.6 28.1 161.1 29.6Q160.7 31.1 159.6 31.8Q158.6 32.6 157.5 32.6Q156.4 32.7 155.0 31.8Q153.5 31.0 153.0 28.7Q152.5 26.5 151.8 25.8Q151.1 25.1 148.6 25.6Q146.0 26.0 145.2 27.1Q144.4 28.1 144.8 29.6Q145.2 31.1 148.4 32.7Q151.6 34.3 154.0 36.4Q156.3 38.6 156.8 40.5Q157.3 42.4 156.4 44.6Q155.4 46.8 152.5 48.3Q149.6 49.9 145.6 50.6Q141.6 51.3 137.8 50.5Q133.9 49.7 131.0 47.1Q128.1 44.5 126.2 46.0Q124.4 47.5 119.9 48.9Q115.4 50.4 114.4 50.3Q113.4 50.3 110.9 49.1Q108.5 48.0 105.9 48.9Q103.4 49.7 101.5 49.9Q99.6 50.1 98.4 49.9Q97.1 49.8 95.4 48.9Q93.6 48.0 92.5 45.8Q91.4 43.6 91.4 41.6Q91.4 39.6 91.9 38.0Q92.4 36.4 93.9 33.7Q95.5 31.0 98.5 28.0Q101.5 25.0 103.2 24.0Q105.0 22.9 107.2 22.1Q109.4 21.3 113.7 20.6Z M202.5 21.6Q205.2 21.0 209.1 20.8Q213.1 20.6 215.2 21.3Q217.3 22.0 218.2 23.0Q219.1 23.9 219.4 25.4Q219.7 26.9 219.1 28.9Q218.4 30.9 216.1 32.7Q213.8 34.4 215.2 35.9Q216.6 37.4 216.5 39.4Q216.3 41.4 214.9 43.2Q213.5 45.0 208.7 47.4Q203.9 49.8 201.5 50.3Q199.1 50.7 195.6 50.0Q192.1 49.3 190.1 47.7Q188.0 46.1 187.1 44.3Q186.2 42.6 186.1 41.3Q185.9 39.9 186.7 37.3Q187.4 34.6 188.9 32.3Q190.3 29.9 192.6 27.6Q194.9 25.3 197.4 23.8Q199.9 22.2 202.5 21.6Z M19.9 67.1Q22.7 66.5 34.6 66.3Q46.4 66.0 53.9 66.7Q61.4 67.4 65.2 69.2Q68.9 71.0 70.0 74.0Q71.0 77.0 70.3 79.0Q69.5 81.0 67.8 83.4Q66.1 85.7 60.6 88.1Q55.1 90.6 47.1 91.8Q39.1 92.9 38.3 93.7Q37.4 94.5 34.8 99.8Q32.1 105.1 29.8 107.6Q27.5 110.1 25.5 111.4Q23.4 112.7 20.4 113.5Q17.4 114.3 15.9 114.2Q14.4 114.2 12.0 113.5Q9.6 112.9 7.3 111.5Q5.0 110.1 3.6 107.9Q2.3 105.6 2.0 102.8Q1.8 99.9 3.0 98.5Q4.3 97.0 5.9 97.2Q7.6 97.3 8.9 98.4Q10.3 99.4 10.8 100.8Q11.3 102.1 10.7 104.2Q10.2 106.4 10.4 106.9Q10.5 107.4 12.0 108.0Q13.4 108.6 15.5 108.1Q17.6 107.5 20.9 104.2Q24.2 100.9 26.9 95.2Q29.5 89.5 30.1 87.3Q30.6 85.1 32.0 83.5Q33.5 81.8 35.3 77.8Q37.1 73.9 37.2 72.6Q37.2 71.4 35.9 71.0Q34.6 70.6 29.2 71.2Q23.9 71.7 21.0 73.4Q18.0 75.0 16.3 77.8Q14.5 80.5 14.9 83.1Q15.2 85.6 16.3 86.2Q17.4 86.9 18.4 86.7Q19.5 86.5 19.9 85.8Q20.4 85.1 20.1 83.8Q19.8 82.4 20.5 80.7Q21.1 79.1 22.1 78.3Q23.1 77.6 24.5 77.2Q25.9 76.9 27.0 77.2Q28.2 77.5 29.0 78.3Q29.8 79.1 30.1 81.7Q30.4 84.4 29.2 85.9Q27.9 87.3 24.8 89.3Q21.6 91.2 17.3 91.4Q13.0 91.5 10.8 89.6Q8.7 87.6 7.8 86.3Q7.0 85.0 6.5 83.3Q6.0 81.5 6.3 79.4Q6.6 77.4 7.8 75.2Q9.0 73.0 10.7 71.5Q12.4 70.0 14.7 68.9Q17.1 67.8 19.9 67.1Z M110.4 72.2Q111.9 71.0 113.7 71.3Q115.5 71.6 115.8 73.2Q116.2 74.9 114.5 79.2Q112.8 83.6 109.4 90.2Q106.0 96.9 105.8 98.4Q105.6 99.9 106.0 100.4Q106.5 101.0 108.4 101.2Q110.4 101.4 112.1 102.3Q113.9 103.2 115.3 99.7Q116.7 96.1 118.8 93.3Q121.0 90.4 125.1 87.4Q129.1 84.4 134.6 83.4Q140.1 82.5 142.7 83.1Q145.4 83.7 147.9 85.5Q150.4 87.4 151.8 86.4Q153.1 85.4 156.3 84.2Q159.5 83.0 163.7 80.2Q167.9 77.5 168.8 78.1Q169.6 78.6 169.5 81.3Q169.3 84.1 170.7 84.8Q172.1 85.5 176.1 84.6Q180.1 83.6 184.8 80.5Q189.4 77.4 190.2 77.3Q190.9 77.2 191.6 77.6Q192.4 78.1 192.9 79.1Q193.4 80.2 195.6 80.4Q197.9 80.6 199.0 81.3Q200.1 82.0 200.6 85.2Q201.0 88.5 206.7 85.9Q212.4 83.4 216.1 83.0Q219.9 82.7 222.3 83.1Q224.7 83.5 226.4 84.7Q228.1 86.0 228.6 87.7Q229.0 89.4 228.0 91.2Q227.1 93.0 225.5 94.5Q224.0 96.0 224.0 96.8Q223.9 97.5 225.3 98.8Q226.6 100.1 229.0 99.0Q231.4 97.9 232.9 98.4Q234.5 99.0 235.3 100.0Q236.1 100.9 236.1 103.5Q236.2 106.1 237.1 106.8Q238.1 107.5 241.1 107.0Q244.1 106.5 245.2 105.7Q246.3 104.9 246.7 103.9Q247.1 102.9 241.0 98.4Q235.0 94.0 234.3 91.7Q233.6 89.4 235.0 87.2Q236.4 85.0 239.7 83.5Q243.0 82.0 247.2 82.0Q251.3 82.0 254.6 83.5Q257.9 85.1 258.4 86.0Q259.0 87.0 259.2 88.8Q259.3 90.6 258.7 92.1Q258.1 93.5 256.7 94.0Q255.4 94.4 254.2 93.9Q253.1 93.3 252.3 92.4Q251.6 91.5 250.8 89.0Q250.0 86.5 247.6 86.8Q245.1 87.1 244.2 87.7Q243.2 88.4 242.9 89.3Q242.6 90.1 242.9 91.0Q243.2 91.9 247.8 94.7Q252.3 97.4 253.9 99.7Q255.6 102.0 255.8 102.8Q256.0 103.6 255.2 105.3Q254.5 107.1 253.3 108.3Q252.0 109.6 248.0 110.8Q243.9 112.0 238.6 111.8Q233.4 111.5 230.9 109.8Q228.4 108.0 227.2 105.8Q226.1 103.6 223.6 106.3Q221.0 109.0 217.2 110.4Q213.4 111.8 209.4 112.1Q205.4 112.4 202.7 111.7Q200.0 111.0 198.8 110.3Q197.5 109.5 196.6 108.5Q195.7 107.4 195.3 105.4Q194.9 103.4 195.6 100.1Q196.4 96.9 198.0 94.6Q199.7 92.4 200.1 91.1Q200.5 89.8 199.9 89.5Q199.4 89.1 194.6 88.9Q189.9 88.7 188.7 89.5Q187.5 90.3 185.3 95.3Q183.1 100.4 183.5 100.8Q183.9 101.2 185.9 101.2Q187.9 101.2 188.9 101.7Q190.0 102.1 190.6 103.4Q191.2 104.6 191.1 105.8Q191.0 107.0 189.7 108.2Q188.5 109.5 183.8 110.8Q179.1 112.2 177.1 112.1Q175.0 112.0 172.9 110.2Q170.8 108.4 174.3 100.2Q177.8 92.1 178.0 90.9Q178.3 89.6 177.3 89.2Q176.4 88.8 174.4 89.2Q172.4 89.6 170.0 89.5Q167.6 89.4 166.6 90.0Q165.5 90.6 163.9 93.3Q162.2 96.1 161.6 98.3Q161.0 100.5 161.4 100.9Q161.9 101.3 163.5 101.3Q165.1 101.2 166.8 101.8Q168.5 102.5 168.9 103.4Q169.3 104.4 169.2 106.2Q169.0 108.0 168.3 108.6Q167.6 109.2 163.6 110.4Q159.6 111.7 156.4 111.9Q153.1 112.2 151.8 111.6Q150.6 111.0 150.0 110.0Q149.5 109.0 150.2 106.2Q150.9 103.4 153.9 96.9Q157.0 90.5 156.3 89.8Q155.6 89.1 152.3 89.5Q149.0 89.9 148.0 91.6Q147.0 93.4 145.3 95.0Q143.7 96.6 144.8 98.6Q145.9 100.6 145.8 102.1Q145.7 103.6 143.4 106.2Q141.1 108.7 139.2 109.2Q137.4 109.7 135.9 110.6Q134.3 111.5 131.2 112.0Q128.1 112.4 125.8 112.2Q123.6 112.0 120.5 110.8Q117.4 109.6 115.8 107.8Q114.1 106.0 112.4 107.6Q110.6 109.2 106.1 110.8Q101.6 112.4 98.9 112.1Q96.1 111.8 94.1 110.4Q92.1 109.1 90.0 110.0Q87.9 111.0 84.5 111.5Q81.1 112.1 79.2 112.0Q77.4 111.9 75.2 111.0Q73.1 110.1 70.2 111.1Q67.4 112.1 65.1 112.2Q62.9 112.3 61.5 111.8Q60.1 111.4 58.7 110.0Q57.4 108.6 56.9 107.1Q56.5 105.6 56.6 104.0Q56.7 102.4 58.2 98.6Q59.8 94.9 63.2 90.7Q66.5 86.5 73.1 84.6Q79.6 82.8 83.4 82.5Q87.1 82.2 89.3 82.6Q91.5 83.0 92.0 83.8Q92.5 84.6 92.2 85.7Q92.0 86.9 91.0 88.2Q90.0 89.5 87.7 94.7Q85.5 99.9 85.9 100.4Q86.3 101.0 88.7 101.2Q91.1 101.4 92.8 102.3Q94.5 103.1 95.5 102.0Q96.5 100.9 102.7 87.2Q108.9 73.4 110.4 72.2Z M139.3 63.9C136.6 59.6 135.9 55.7 139.3 54.1C142.7 55.7 142.0 59.6 139.3 63.9ZM140.7 64.7C143.1 60.2 146.1 57.6 149.2 59.8C149.5 63.6 145.8 64.9 140.7 64.7ZM140.7 66.3C145.8 66.1 149.5 67.4 149.2 71.2C146.1 73.4 143.1 70.8 140.7 66.3ZM139.3 67.1C142.0 71.4 142.7 75.3 139.3 76.9C135.9 75.3 136.6 71.4 139.3 67.1ZM137.9 66.3C135.5 70.8 132.5 73.4 129.4 71.2C129.1 67.4 132.8 66.1 137.9 66.3ZM137.9 64.7C132.8 64.9 129.1 63.6 129.4 59.8C132.5 57.6 135.5 60.2 137.9 64.7Z" fill="#FFFFFF" stroke="#FFFFFF" stroke-width="8.5" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M68.0 2.0Q76.2 2.0 83.8 2.2Q91.4 2.4 95.2 3.2Q99.1 4.1 101.0 5.2Q102.9 6.2 103.9 7.2Q104.9 8.1 105.2 9.6Q105.5 11.1 105.4 13.2Q105.3 15.4 104.3 17.2Q103.2 19.1 100.2 21.6Q97.1 24.1 93.1 25.4Q89.1 26.6 81.6 27.6Q74.1 28.7 69.6 36.1Q65.0 43.6 62.0 46.1Q59.0 48.6 57.2 49.2Q55.4 49.7 52.2 49.9Q48.9 50.0 46.2 49.1Q43.4 48.1 41.7 46.8Q40.0 45.5 38.7 43.8Q37.5 42.0 36.9 40.2Q36.4 38.4 36.5 37.2Q36.6 36.1 37.7 34.8Q38.8 33.5 40.2 33.1Q41.6 32.8 43.3 33.9Q45.0 35.0 45.7 36.8Q46.4 38.6 45.9 40.5Q45.3 42.4 45.7 43.2Q46.2 44.1 47.4 44.4Q48.6 44.7 50.4 44.3Q52.1 43.8 54.0 42.4Q56.0 40.9 57.6 38.7Q59.1 36.6 61.5 32.0Q63.8 27.4 64.6 24.8Q65.4 22.1 64.9 22.0Q64.5 21.9 62.4 23.6Q60.4 25.3 58.4 26.4Q56.3 27.5 53.7 27.6Q51.1 27.7 49.0 27.1Q47.0 26.6 44.6 24.1Q42.2 21.6 41.7 20.5Q41.3 19.4 41.4 16.7Q41.5 14.0 42.5 12.0Q43.5 10.0 46.2 7.5Q48.8 5.0 51.7 4.0Q54.6 2.9 57.2 2.5Q59.9 2.0 68.0 2.0Z M70.4 6.6Q68.9 6.4 65.9 6.6Q62.9 6.8 59.2 8.1Q55.4 9.5 52.6 12.6Q49.7 15.6 49.5 17.4Q49.4 19.1 49.8 20.3Q50.2 21.4 51.2 22.1Q52.1 22.8 53.2 22.6Q54.3 22.4 54.8 21.7Q55.3 20.9 55.5 18.6Q55.8 16.4 56.6 15.2Q57.5 14.0 58.8 13.4Q60.1 12.9 62.1 13.4Q64.0 14.0 64.7 15.2Q65.3 16.4 65.4 18.3Q65.5 20.2 66.3 19.9Q67.0 19.6 69.2 16.0Q71.3 12.4 71.9 10.4Q72.5 8.5 72.2 7.6Q71.9 6.7 70.4 6.6Z M88.0 7.0Q85.9 6.9 84.7 7.7Q83.5 8.5 81.4 12.7Q79.2 16.9 78.7 18.6Q78.2 20.4 78.7 21.3Q79.1 22.3 80.4 22.4Q81.6 22.4 85.1 21.6Q88.6 20.8 90.7 19.7Q92.7 18.6 94.4 16.8Q96.0 15.0 96.0 13.2Q96.1 11.4 95.1 10.2Q94.2 9.0 92.1 8.0Q90.1 7.1 88.0 7.0Z M234.6 11.3Q236.3 9.0 238.4 9.1Q240.4 9.2 241.1 10.4Q241.8 11.6 240.3 15.9Q238.7 20.1 235.4 26.7Q232.0 33.3 231.1 35.8Q230.2 38.4 230.3 38.7Q230.5 39.0 233.8 39.3Q237.1 39.5 237.8 40.2Q238.6 40.9 238.7 42.3Q238.8 43.6 237.2 45.5Q235.5 47.5 231.6 48.8Q227.6 50.2 225.6 50.3Q223.6 50.5 222.2 49.8Q220.9 49.2 220.2 48.3Q219.5 47.5 219.4 45.2Q219.4 42.9 226.2 28.3Q233.0 13.7 234.6 11.3Z M175.1 18.0Q179.0 15.5 180.8 15.5Q182.7 15.5 182.9 16.9Q183.1 18.3 185.1 18.3Q187.1 18.2 188.1 18.6Q189.0 19.0 189.7 19.8Q190.4 20.6 190.5 22.1Q190.6 23.5 189.3 25.0Q188.0 26.5 185.7 27.0Q183.5 27.5 181.9 27.0Q180.4 26.5 179.2 27.0Q178.0 27.5 176.4 30.2Q174.7 32.9 173.9 35.8Q173.2 38.6 173.6 39.0Q174.1 39.3 176.1 39.2Q178.1 39.1 179.0 39.6Q180.0 40.1 180.5 41.5Q181.0 42.9 180.5 44.2Q179.9 45.5 178.2 46.8Q176.6 48.2 174.7 48.8Q172.9 49.4 170.3 49.9Q167.6 50.5 166.3 50.2Q165.0 50.0 163.5 49.0Q162.0 48.0 161.8 46.4Q161.6 44.9 165.0 36.5Q168.4 28.1 166.3 27.1Q164.2 26.1 163.9 25.3Q163.6 24.6 164.3 23.9Q165.1 23.1 168.2 21.8Q171.3 20.6 175.1 18.0Z M113.7 20.6Q117.9 20.0 121.2 20.1Q124.4 20.2 125.2 20.6Q126.0 21.0 126.4 21.7Q126.9 22.4 123.9 28.7Q121.0 35.0 120.7 36.5Q120.5 38.1 124.2 38.8Q127.9 39.4 129.4 38.2Q131.0 37.0 132.5 37.0Q134.0 37.0 135.3 38.5Q136.5 40.0 136.7 42.3Q136.9 44.6 138.0 45.2Q139.1 45.8 141.4 45.8Q143.6 45.7 145.0 45.2Q146.4 44.7 147.1 44.0Q147.8 43.4 148.0 42.2Q148.3 41.1 147.7 40.3Q147.1 39.5 143.7 37.6Q140.4 35.8 138.5 34.0Q136.6 32.2 136.1 30.6Q135.7 29.1 136.3 26.8Q137.0 24.5 139.6 22.9Q142.1 21.4 145.3 20.7Q148.5 20.0 150.2 20.1Q151.9 20.3 155.2 21.6Q158.5 22.9 159.6 24.0Q160.7 25.1 161.1 26.6Q161.6 28.1 161.1 29.6Q160.7 31.1 159.6 31.8Q158.6 32.6 157.5 32.6Q156.4 32.7 155.0 31.8Q153.5 31.0 153.0 28.7Q152.5 26.5 151.8 25.8Q151.1 25.1 148.6 25.6Q146.0 26.0 145.2 27.1Q144.4 28.1 144.8 29.6Q145.2 31.1 148.4 32.7Q151.6 34.3 154.0 36.4Q156.3 38.6 156.8 40.5Q157.3 42.4 156.4 44.6Q155.4 46.8 152.5 48.3Q149.6 49.9 145.6 50.6Q141.6 51.3 137.8 50.5Q133.9 49.7 131.0 47.1Q128.1 44.5 126.2 46.0Q124.4 47.5 119.9 48.9Q115.4 50.4 114.4 50.3Q113.4 50.3 110.9 49.1Q108.5 48.0 105.9 48.9Q103.4 49.7 101.5 49.9Q99.6 50.1 98.4 49.9Q97.1 49.8 95.4 48.9Q93.6 48.0 92.5 45.8Q91.4 43.6 91.4 41.6Q91.4 39.6 91.9 38.0Q92.4 36.4 93.9 33.7Q95.5 31.0 98.5 28.0Q101.5 25.0 103.2 24.0Q105.0 22.9 107.2 22.1Q109.4 21.3 113.7 20.6Z M202.5 21.6Q205.2 21.0 209.1 20.8Q213.1 20.6 215.2 21.3Q217.3 22.0 218.2 23.0Q219.1 23.9 219.4 25.4Q219.7 26.9 219.1 28.9Q218.4 30.9 216.1 32.7Q213.8 34.4 215.2 35.9Q216.6 37.4 216.5 39.4Q216.3 41.4 214.9 43.2Q213.5 45.0 208.7 47.4Q203.9 49.8 201.5 50.3Q199.1 50.7 195.6 50.0Q192.1 49.3 190.1 47.7Q188.0 46.1 187.1 44.3Q186.2 42.6 186.1 41.3Q185.9 39.9 186.7 37.3Q187.4 34.6 188.9 32.3Q190.3 29.9 192.6 27.6Q194.9 25.3 197.4 23.8Q199.9 22.2 202.5 21.6Z M209.5 23.9Q208.4 23.9 205.5 25.2Q202.5 26.5 200.2 29.2Q197.9 32.0 197.9 32.7Q197.9 33.5 199.1 33.9Q200.4 34.2 202.0 34.0Q203.6 33.9 206.4 32.4Q209.1 31.0 210.3 29.6Q211.4 28.3 211.7 27.4Q212.0 26.4 211.3 25.1Q210.6 23.9 209.5 23.9Z M115.7 26.1Q115.0 25.9 112.5 26.9Q109.9 27.9 108.2 29.2Q106.5 30.5 104.2 33.0Q102.0 35.5 101.0 38.0Q99.9 40.4 100.5 42.2Q101.0 44.0 101.7 44.3Q102.5 44.5 103.5 44.3Q104.5 44.0 107.3 42.3Q110.2 40.6 113.1 34.8Q116.1 29.1 116.3 27.7Q116.5 26.3 115.7 26.1Z M207.4 36.8Q206.9 36.5 205.2 37.2Q203.4 37.9 200.0 38.2Q196.5 38.6 196.1 39.1Q195.7 39.6 195.8 41.1Q195.8 42.6 197.1 43.5Q198.4 44.5 199.9 44.8Q201.4 45.2 203.9 44.8Q206.4 44.4 207.2 43.5Q208.0 42.6 207.9 39.8Q207.8 37.1 207.4 36.8Z M19.9 67.1Q22.7 66.5 34.6 66.3Q46.4 66.0 53.9 66.7Q61.4 67.4 65.2 69.2Q68.9 71.0 70.0 74.0Q71.0 77.0 70.3 79.0Q69.5 81.0 67.8 83.4Q66.1 85.7 60.6 88.1Q55.1 90.6 47.1 91.8Q39.1 92.9 38.3 93.7Q37.4 94.5 34.8 99.8Q32.1 105.1 29.8 107.6Q27.5 110.1 25.5 111.4Q23.4 112.7 20.4 113.5Q17.4 114.3 15.9 114.2Q14.4 114.2 12.0 113.5Q9.6 112.9 7.3 111.5Q5.0 110.1 3.6 107.9Q2.3 105.6 2.0 102.8Q1.8 99.9 3.0 98.5Q4.3 97.0 5.9 97.2Q7.6 97.3 8.9 98.4Q10.3 99.4 10.8 100.8Q11.3 102.1 10.7 104.2Q10.2 106.4 10.4 106.9Q10.5 107.4 12.0 108.0Q13.4 108.6 15.5 108.1Q17.6 107.5 20.9 104.2Q24.2 100.9 26.9 95.2Q29.5 89.5 30.1 87.3Q30.6 85.1 32.0 83.5Q33.5 81.8 35.3 77.8Q37.1 73.9 37.2 72.6Q37.2 71.4 35.9 71.0Q34.6 70.6 29.2 71.2Q23.9 71.7 21.0 73.4Q18.0 75.0 16.3 77.8Q14.5 80.5 14.9 83.1Q15.2 85.6 16.3 86.2Q17.4 86.9 18.4 86.7Q19.5 86.5 19.9 85.8Q20.4 85.1 20.1 83.8Q19.8 82.4 20.5 80.7Q21.1 79.1 22.1 78.3Q23.1 77.6 24.5 77.2Q25.9 76.9 27.0 77.2Q28.2 77.5 29.0 78.3Q29.8 79.1 30.1 81.7Q30.4 84.4 29.2 85.9Q27.9 87.3 24.8 89.3Q21.6 91.2 17.3 91.4Q13.0 91.5 10.8 89.6Q8.7 87.6 7.8 86.3Q7.0 85.0 6.5 83.3Q6.0 81.5 6.3 79.4Q6.6 77.4 7.8 75.2Q9.0 73.0 10.7 71.5Q12.4 70.0 14.7 68.9Q17.1 67.8 19.9 67.1Z M53.0 71.1Q51.4 70.9 50.7 71.3Q49.9 71.7 48.1 74.3Q46.3 76.9 44.6 80.4Q43.0 84.0 42.9 84.7Q42.8 85.4 43.2 85.8Q43.6 86.2 44.8 86.4Q46.0 86.5 49.8 85.6Q53.6 84.8 55.7 83.6Q57.9 82.5 59.2 81.0Q60.5 79.5 60.8 77.9Q61.1 76.4 60.5 75.3Q59.9 74.2 57.3 72.7Q54.6 71.3 53.0 71.1Z M110.4 72.2Q111.9 71.0 113.7 71.3Q115.5 71.6 115.8 73.2Q116.2 74.9 114.5 79.2Q112.8 83.6 109.4 90.2Q106.0 96.9 105.8 98.4Q105.6 99.9 106.0 100.4Q106.5 101.0 108.4 101.2Q110.4 101.4 112.1 102.3Q113.9 103.2 115.3 99.7Q116.7 96.1 118.8 93.3Q121.0 90.4 125.1 87.4Q129.1 84.4 134.6 83.4Q140.1 82.5 142.7 83.1Q145.4 83.7 147.9 85.5Q150.4 87.4 151.8 86.4Q153.1 85.4 156.3 84.2Q159.5 83.0 163.7 80.2Q167.9 77.5 168.8 78.1Q169.6 78.6 169.5 81.3Q169.3 84.1 170.7 84.8Q172.1 85.5 176.1 84.6Q180.1 83.6 184.8 80.5Q189.4 77.4 190.2 77.3Q190.9 77.2 191.6 77.6Q192.4 78.1 192.9 79.1Q193.4 80.2 195.6 80.4Q197.9 80.6 199.0 81.3Q200.1 82.0 200.6 85.2Q201.0 88.5 206.7 85.9Q212.4 83.4 216.1 83.0Q219.9 82.7 222.3 83.1Q224.7 83.5 226.4 84.7Q228.1 86.0 228.6 87.7Q229.0 89.4 228.0 91.2Q227.1 93.0 225.5 94.5Q224.0 96.0 224.0 96.8Q223.9 97.5 225.3 98.8Q226.6 100.1 229.0 99.0Q231.4 97.9 232.9 98.4Q234.5 99.0 235.3 100.0Q236.1 100.9 236.1 103.5Q236.2 106.1 237.1 106.8Q238.1 107.5 241.1 107.0Q244.1 106.5 245.2 105.7Q246.3 104.9 246.7 103.9Q247.1 102.9 241.0 98.4Q235.0 94.0 234.3 91.7Q233.6 89.4 235.0 87.2Q236.4 85.0 239.7 83.5Q243.0 82.0 247.2 82.0Q251.3 82.0 254.6 83.5Q257.9 85.1 258.4 86.0Q259.0 87.0 259.2 88.8Q259.3 90.6 258.7 92.1Q258.1 93.5 256.7 94.0Q255.4 94.4 254.2 93.9Q253.1 93.3 252.3 92.4Q251.6 91.5 250.8 89.0Q250.0 86.5 247.6 86.8Q245.1 87.1 244.2 87.7Q243.2 88.4 242.9 89.3Q242.6 90.1 242.9 91.0Q243.2 91.9 247.8 94.7Q252.3 97.4 253.9 99.7Q255.6 102.0 255.8 102.8Q256.0 103.6 255.2 105.3Q254.5 107.1 253.3 108.3Q252.0 109.6 248.0 110.8Q243.9 112.0 238.6 111.8Q233.4 111.5 230.9 109.8Q228.4 108.0 227.2 105.8Q226.1 103.6 223.6 106.3Q221.0 109.0 217.2 110.4Q213.4 111.8 209.4 112.1Q205.4 112.4 202.7 111.7Q200.0 111.0 198.8 110.3Q197.5 109.5 196.6 108.5Q195.7 107.4 195.3 105.4Q194.9 103.4 195.6 100.1Q196.4 96.9 198.0 94.6Q199.7 92.4 200.1 91.1Q200.5 89.8 199.9 89.5Q199.4 89.1 194.6 88.9Q189.9 88.7 188.7 89.5Q187.5 90.3 185.3 95.3Q183.1 100.4 183.5 100.8Q183.9 101.2 185.9 101.2Q187.9 101.2 188.9 101.7Q190.0 102.1 190.6 103.4Q191.2 104.6 191.1 105.8Q191.0 107.0 189.7 108.2Q188.5 109.5 183.8 110.8Q179.1 112.2 177.1 112.1Q175.0 112.0 172.9 110.2Q170.8 108.4 174.3 100.2Q177.8 92.1 178.0 90.9Q178.3 89.6 177.3 89.2Q176.4 88.8 174.4 89.2Q172.4 89.6 170.0 89.5Q167.6 89.4 166.6 90.0Q165.5 90.6 163.9 93.3Q162.2 96.1 161.6 98.3Q161.0 100.5 161.4 100.9Q161.9 101.3 163.5 101.3Q165.1 101.2 166.8 101.8Q168.5 102.5 168.9 103.4Q169.3 104.4 169.2 106.2Q169.0 108.0 168.3 108.6Q167.6 109.2 163.6 110.4Q159.6 111.7 156.4 111.9Q153.1 112.2 151.8 111.6Q150.6 111.0 150.0 110.0Q149.5 109.0 150.2 106.2Q150.9 103.4 153.9 96.9Q157.0 90.5 156.3 89.8Q155.6 89.1 152.3 89.5Q149.0 89.9 148.0 91.6Q147.0 93.4 145.3 95.0Q143.7 96.6 144.8 98.6Q145.9 100.6 145.8 102.1Q145.7 103.6 143.4 106.2Q141.1 108.7 139.2 109.2Q137.4 109.7 135.9 110.6Q134.3 111.5 131.2 112.0Q128.1 112.4 125.8 112.2Q123.6 112.0 120.5 110.8Q117.4 109.6 115.8 107.8Q114.1 106.0 112.4 107.6Q110.6 109.2 106.1 110.8Q101.6 112.4 98.9 112.1Q96.1 111.8 94.1 110.4Q92.1 109.1 90.0 110.0Q87.9 111.0 84.5 111.5Q81.1 112.1 79.2 112.0Q77.4 111.9 75.2 111.0Q73.1 110.1 70.2 111.1Q67.4 112.1 65.1 112.2Q62.9 112.3 61.5 111.8Q60.1 111.4 58.7 110.0Q57.4 108.6 56.9 107.1Q56.5 105.6 56.6 104.0Q56.7 102.4 58.2 98.6Q59.8 94.9 63.2 90.7Q66.5 86.5 73.1 84.6Q79.6 82.8 83.4 82.5Q87.1 82.2 89.3 82.6Q91.5 83.0 92.0 83.8Q92.5 84.6 92.2 85.7Q92.0 86.9 91.0 88.2Q90.0 89.5 87.7 94.7Q85.5 99.9 85.9 100.4Q86.3 101.0 88.7 101.2Q91.1 101.4 92.8 102.3Q94.5 103.1 95.5 102.0Q96.5 100.9 102.7 87.2Q108.9 73.4 110.4 72.2Z M138.3 85.3Q137.4 85.3 134.2 87.2Q131.1 89.2 129.0 91.8Q126.9 94.5 127.1 95.2Q127.2 95.9 128.0 96.4Q128.9 96.8 130.4 96.6Q131.9 96.5 135.5 94.5Q139.0 92.5 139.8 91.5Q140.5 90.5 140.8 89.0Q141.0 87.5 140.1 86.4Q139.1 85.3 138.3 85.3Z M216.9 85.8Q215.5 86.0 212.5 88.3Q209.5 90.6 208.4 92.7Q207.2 94.9 207.3 95.5Q207.5 96.0 208.4 96.4Q209.4 96.8 211.6 96.3Q213.9 95.8 216.8 93.7Q219.7 91.6 220.3 90.3Q221.0 88.9 220.7 87.8Q220.5 86.6 219.4 86.1Q218.4 85.6 216.9 85.8Z M80.9 88.0Q80.0 88.0 76.7 89.7Q73.5 91.4 71.0 94.0Q68.6 96.5 67.0 99.3Q65.4 102.1 65.4 103.2Q65.3 104.4 65.9 105.3Q66.4 106.2 67.4 106.4Q68.4 106.7 70.0 106.3Q71.6 105.9 73.7 104.2Q75.7 102.6 77.9 98.7Q80.1 94.8 81.1 92.1Q82.1 89.4 82.0 88.7Q81.8 88.0 80.9 88.0Z M133.4 100.0Q131.9 100.0 128.5 100.4Q125.2 100.9 124.8 102.1Q124.5 103.4 124.9 104.4Q125.2 105.4 126.9 106.2Q128.6 106.9 132.1 106.7Q135.5 106.4 136.0 105.6Q136.5 104.8 136.5 102.9Q136.5 101.0 135.7 100.5Q135.0 100.0 133.4 100.0Z M213.2 99.8Q212.0 100.0 208.5 100.5Q205.0 101.0 204.7 101.8Q204.4 102.6 204.9 104.1Q205.5 105.6 206.3 106.2Q207.1 106.7 208.8 106.9Q210.4 107.2 213.2 106.6Q216.0 106.0 216.4 105.5Q216.7 104.9 216.6 102.6Q216.4 100.3 215.4 99.9Q214.4 99.6 213.2 99.8Z M139.3 63.9C136.6 59.6 135.9 55.7 139.3 54.1C142.7 55.7 142.0 59.6 139.3 63.9ZM140.7 64.7C143.1 60.2 146.1 57.6 149.2 59.8C149.5 63.6 145.8 64.9 140.7 64.7ZM140.7 66.3C145.8 66.1 149.5 67.4 149.2 71.2C146.1 73.4 143.1 70.8 140.7 66.3ZM139.3 67.1C142.0 71.4 142.7 75.3 139.3 76.9C135.9 75.3 136.6 71.4 139.3 67.1ZM137.9 66.3C135.5 70.8 132.5 73.4 129.4 71.2C129.1 67.4 132.8 66.1 137.9 66.3ZM137.9 64.7C132.8 64.9 129.1 63.6 129.4 59.8C132.5 57.6 135.5 60.2 137.9 64.7Z" fill-rule="evenodd" fill="#EA5F9E"/>
+  </symbol>
 </svg>
 
 <header>
@@ -2454,7 +3636,7 @@ def index_page() -> str:
     <div style="display:flex;gap:5px;flex-shrink:0;">
       <button class="btn" id="btnSelect" onclick="toggleSelectMode()"><svg class="ico"><use href="#ic-batch"/></svg>批量</button>
       <button class="btn icon-only" onclick="openSmbModal()" title="SMB 网络存储与图库配置"><svg class="ico"><use href="#ic-smb"/></svg></button>
-      <button class="btn icon-only" onclick="openThemeModal()" title="外观与配色"><svg class="ico"><use href="#ic-palette"/></svg></button>
+      <button class="btn icon-only" onclick="openThemeModal()" title="外观与配色"><svg class="ico ico-theme-default"><use href="#ic-palette"/></svg><svg class="ico ico-theme-hina"><use href="#ic-hina"/></svg></button>
       <button class="btn icon-only" onclick="openQrModal()" title="手机扫码连接"><svg class="ico"><use href="#ic-phone"/></svg></button>
     </div>
   </div>
@@ -2476,6 +3658,15 @@ def index_page() -> str:
 
 <div class="workspace">
   <aside class="sidebar" id="sidebar">
+    <div class="hina-brand-banner" onclick="quickToggleLightDark(event)" title="点击一键切换日间晴空 / 星夜冰川模式">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <svg class="ico" style="width:28px;height:28px;"><use href="#ic-hina"/></svg>
+        <svg style="width:112px;height:44px;display:block;flex-shrink:0;"><use href="#ic-pp-logo"/></svg>
+      </div>
+      <span class="hina-five-dots" title="点击切换深浅模式">
+        <i style="background:#ff88b8;"></i><i style="background:#4ddcc8;"></i><i style="background:#f7d266;"></i><i style="background:#8ad97b;"></i><i style="background:#b8a8f8;"></i>
+      </span>
+    </div>
     <div class="bm-box-desktop">
       <div class="sidebar-head">
         <h4>⭐ 收藏路径</h4>
@@ -2494,6 +3685,22 @@ def index_page() -> str:
   <main class="main-stage" id="mainStage">
     <div class="active-folders-bar" id="activeFoldersBar"></div>
     <div class="crumb-bar" id="folderBreadcrumbBar"></div>
+    <div class="fs-toolbar" id="folderActionBar">
+      <div class="fs-toolbar-desktop-acts" id="fsDesktopWriteBtns">
+        <button class="btn primary" style="min-height:30px;padding:4px 11px;font-size:12px;" onclick="openCreateFolderModal()"><svg class="ico ico-sm"><use href="#ic-folder-plus"/></svg>新建文件夹</button>
+        <button class="btn" style="min-height:30px;padding:4px 11px;font-size:12px;" onclick="triggerFileUpload()"><svg class="ico ico-sm"><use href="#ic-upload"/></svg>上传文件</button>
+        <button class="btn" style="min-height:30px;padding:4px 11px;font-size:12px;" onclick="openCreateFileModal()"><svg class="ico ico-sm"><use href="#ic-note"/></svg>新建笔记</button>
+      </div>
+      <div class="fs-kind-pills" title="按文件类型快速筛选">
+        <button class="fs-kind-btn on" id="fkAll" onclick="setFolderKindFilter('')">全部</button>
+        <button class="fs-kind-btn" id="fkPhoto" onclick="setFolderKindFilter('photo')">照片</button>
+        <button class="fs-kind-btn" id="fkVideo" onclick="setFolderKindFilter('video')">视频</button>
+        <button class="fs-kind-btn" id="fkDoc" onclick="setFolderKindFilter('document')">文档</button>
+      </div>
+      <button class="btn" id="btnFsRecursive" style="min-height:28px;padding:3px 9px;font-size:11.5px;" onclick="toggleFolderRecursive()" title="搜索时包含所有子目录">含子目录</button>
+      <button class="btn fs-refresh-btn" id="btnFsRefresh" onclick="refreshCurrentFolder()" title="刷新当前目录磁盘状态"><svg class="ico ico-sm"><use href="#ic-refresh"/></svg><span class="fs-refresh-label">刷新</span></button>
+    </div>
+    <input type="file" id="fsUploadInput" multiple style="display:none;" onchange="handleFileInputUpload(this)" />
     <div class="status-bar">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <div class="mode-switch" title="切换标签聚合视图 / 物理文件夹层级视图">
@@ -2525,12 +3732,31 @@ def index_page() -> str:
     <div class="load-more-wrap" id="loadMoreWrap" style="display:none;">
       <button class="btn" onclick="loadMore()">加载更多...</button>
     </div>
+    <div class="hina-gallery-footer" aria-hidden="true">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <svg style="width:26px;height:26px;display:block;"><use href="#ic-hina"/></svg>
+        <svg style="width:116px;height:48px;display:block;"><use href="#ic-pp-logo"/></svg>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;font-size:11px;color:var(--text-faint);font-weight:600;">
+        <span>HIKAWA HINA · るんっ♪</span>
+        <span class="hina-five-dots">
+          <i style="background:#ff88b8;"></i><i style="background:#4ddcc8;"></i><i style="background:#f7d266;"></i><i style="background:#8ad97b;"></i><i style="background:#b8a8f8;"></i>
+        </span>
+      </div>
+    </div>
   </main>
 </div>
 
 <div class="batch-bar" id="batchBar">
   <span id="selCount" style="font-size:13px;font-weight:600;">已选 0 项</span>
-  <div class="batch-rate-group" title="批量设置星级（同步写入 Rating/N星 标签）">
+  <div id="batchFsBtns" style="display:none;align-items:center;gap:6px;flex-wrap:wrap;">
+    <button class="btn" id="btnBatchRename" style="min-height:32px;padding:4px 10px;font-size:12px;" onclick="batchRenameSelected()">重命名</button>
+    <button class="btn" style="min-height:32px;padding:4px 10px;font-size:12px;" onclick="setClipboardFromSelection('cut')">剪切</button>
+    <button class="btn" style="min-height:32px;padding:4px 10px;font-size:12px;" onclick="setClipboardFromSelection('copy')">复制</button>
+    <button class="btn" style="min-height:32px;padding:4px 10px;font-size:12px;" onclick="openMoveModalFromSelection('move')">移动到...</button>
+    <button class="btn danger" style="min-height:32px;padding:4px 10px;font-size:12px;" onclick="openDeleteModalFromSelection()">删除</button>
+  </div>
+  <div class="batch-rate-group" id="batchRateGroup" title="批量设置星级（同步写入 Rating/N星 标签）">
     <button class="batch-rate-btn" onclick="applyBatchRating(0)">0★</button>
     <button class="batch-rate-btn" onclick="applyBatchRating(1)">1★</button>
     <button class="batch-rate-btn" onclick="applyBatchRating(2)">2★</button>
@@ -2543,6 +3769,136 @@ def index_page() -> str:
   <button class="btn" onclick="openCullModal('zip')"><svg class="ico ico-sm"><use href="#ic-download"/></svg>打包下载</button>
   <input id="batchTagInput" class="search-input" style="min-height:34px;padding:5px 12px;font-size:12.5px;" placeholder="自定义标签如 Stage/成片" />
   <button class="btn primary" style="min-height:34px;padding:5px 12px;font-size:12.5px;" onclick="applyBatchTag()">写入XMP</button>
+</div>
+
+<!-- Functional Smart Scroll-to-Top Button (Appears ONLY when deeply scrolled, 0 wasted space at top!) -->
+<button class="hina-top-btn" id="btnBackToTop" onclick="scrollBackToTop(this)" title="返回顶部">
+  <svg style="width:28px;height:28px;display:block;"><use href="#ic-hina"/></svg>
+</button>
+
+<!-- Folder View v1.1 Overlays: Desktop Context Menu, Mobile Bottom Sheet, FAB, Clipboard, Drop Zone, Modals, Toast -->
+<div class="fs-ctx-menu" id="fsCtxMenu"></div>
+
+<div class="fs-sheet-backdrop" id="fsActionSheetBackdrop" onclick="if(event.target===this)closeMobileActionSheet()">
+  <div class="fs-action-sheet" id="fsActionSheet"></div>
+</div>
+
+<button class="fs-mobile-fab" id="fsMobileFab" onclick="openMobileCreateSheet()" title="新建或上传">+</button>
+
+<div class="fs-clip-banner" id="fsClipBanner">
+  <span id="fsClipText">已选 0 项</span>
+  <button class="btn primary" style="min-height:30px;padding:3px 12px;font-size:12px;" onclick="pasteClipboardHere()">粘贴到此目录</button>
+  <button class="btn" style="min-height:30px;padding:3px 9px;font-size:12px;" onclick="clearClipboard()">取消</button>
+</div>
+
+<div class="fs-drop-overlay" id="fsDropOverlay">
+  <div class="fs-drop-box">
+    <div style="margin-bottom:10px;"><svg class="ico" style="width:44px;height:44px;"><use href="#ic-upload"/></svg></div>
+    <div style="font-size:17px;font-weight:700;color:var(--text);">松手即可上传到当前文件夹</div>
+    <div id="fsDropTargetLabel" style="font-size:12.5px;color:var(--text-sub);margin-top:6px;word-break:break-all;"></div>
+  </div>
+</div>
+
+<div class="fs-upload-banner" id="fsUploadBanner">
+  <div style="display:flex;justify-content:space-between;align-items:center;font-size:12.5px;">
+    <strong id="fsUploadTitle">正在上传...</strong>
+    <span id="fsUploadPct" style="color:var(--accent-text);font-weight:600;">0%</span>
+  </div>
+  <div id="fsUploadSub" style="font-size:11.5px;color:var(--text-sub);margin-top:3px;"></div>
+  <div class="fs-upload-bar-bg"><div class="fs-upload-bar-fill" id="fsUploadFill"></div></div>
+</div>
+
+<div class="global-toast" id="globalToast">
+  <span id="globalToastText"></span>
+  <button class="global-toast-undo" id="globalToastUndo" style="display:none;" onclick="triggerToastUndo()">撤销</button>
+</div>
+
+<!-- Create Folder / Create Note / Rename Modal -->
+<div class="modal" id="fsPromptModal" style="z-index:165;" onclick="if(event.target===this)closeFsPromptModal()">
+  <div class="modal-box" style="max-width:460px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+      <h3 id="fsPromptTitle" style="font-size:16px;">新建文件夹</h3>
+      <button class="btn" style="padding:4px 10px;min-height:32px;" onclick="closeFsPromptModal()">✕</button>
+    </div>
+    <div id="fsPromptHint" style="font-size:12px;color:var(--text-sub);margin-bottom:8px;word-break:break-all;"></div>
+    <input id="fsPromptInput" class="search-input" style="margin-bottom:10px;" placeholder="请输入名称..." onkeydown="if(event.key==='Enter')submitFsPromptModal()" />
+    <textarea id="fsPromptContent" class="search-input" style="display:none;min-height:130px;border-radius:14px;padding:10px 12px;resize:vertical;margin-bottom:10px;font-family:inherit;" placeholder="输入文档/笔记内容（支持 Markdown）..."></textarea>
+    <div id="fsPromptErr" style="font-size:12px;color:var(--danger);margin-bottom:8px;min-height:16px;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn" onclick="closeFsPromptModal()">取消</button>
+      <button class="btn primary" id="fsPromptSubmitBtn" onclick="submitFsPromptModal()">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- Move / Copy Destination Folder Picker Modal -->
+<div class="modal" id="fsMoveModal" style="z-index:165;" onclick="if(event.target===this)closeFsMoveModal()">
+  <div class="modal-box" style="max-width:620px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <div class="space-seg">
+        <button class="seg-btn active-shoot" id="fsMoveTabMove" onclick="setFsMoveMode('move')"><svg class="ico ico-sm"><use href="#ic-move"/></svg>移动到</button>
+        <button class="seg-btn" id="fsMoveTabCopy" onclick="setFsMoveMode('copy')"><svg class="ico ico-sm"><use href="#ic-copy"/></svg>复制到</button>
+      </div>
+      <button class="btn" style="padding:4px 10px;min-height:32px;" onclick="closeFsMoveModal()">✕</button>
+    </div>
+    <div id="fsMoveSummary" style="font-size:12.5px;color:var(--text-sub);margin-bottom:8px;"></div>
+    <div style="display:flex;gap:8px;margin-bottom:8px;">
+      <input id="fsMoveSearch" class="search-input" placeholder="筛选目标文件夹..." oninput="renderFsMoveTree()" />
+      <button class="btn" onclick="createSubfolderInMoveModal()">+ 新建子目录</button>
+    </div>
+    <div class="folder-list" id="fsMoveTreeBox" style="max-height:42vh;">加载目录中...</div>
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px;">
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-sub);">
+        <span>重名处理：</span>
+        <select id="fsMoveConflict" class="ctrl-select" style="min-height:30px;padding:2px 8px;">
+          <option value="rename">自动重命名</option>
+          <option value="skip">跳过同名</option>
+          <option value="overwrite">覆盖同名</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn" onclick="closeFsMoveModal()">取消</button>
+        <button class="btn primary" id="fsMoveConfirmBtn" onclick="confirmFsMoveModal()">确认执行</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Safe Delete Confirmation Modal -->
+<div class="modal" id="fsDeleteModal" style="z-index:165;" onclick="if(event.target===this)closeFsDeleteModal()">
+  <div class="modal-box" style="max-width:440px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 style="font-size:16px;color:var(--danger);">删除确认</h3>
+      <button class="btn" style="padding:4px 10px;min-height:32px;" onclick="closeFsDeleteModal()">✕</button>
+    </div>
+    <div id="fsDeleteSummary" style="font-size:13.5px;color:var(--text);margin-bottom:10px;line-height:1.5;"></div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-sub);padding:9px 11px;border-radius:10px;background:var(--surface);border:1px solid var(--border);margin-bottom:12px;cursor:pointer;">
+      <input type="checkbox" id="fsDeletePermChk" style="width:16px;height:16px;accent-color:var(--danger);" onchange="syncDeleteConfirmMode()" />
+      <span>永久彻底删除（跳过 .mediahub_trash 回收站，<b>不可撤销</b>）</span>
+    </label>
+    <div id="fsDeleteHoldHint" class="hold-hint">永久删除不可撤销，请按住下方按钮 1.4 秒确认</div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;">
+      <button class="btn" onclick="closeFsDeleteModal()">取消</button>
+      <button class="btn danger hold-confirm-btn" id="fsDeleteConfirmBtn" type="button">
+        <span class="hold-label" id="fsDeleteBtnLabel">移入回收站</span>
+        <span class="hold-fill" aria-hidden="true">松手取消 · 按住确认永久删除</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- Folder / File Properties Modal -->
+<div class="modal" id="fsStatModal" style="z-index:165;" onclick="if(event.target===this)document.getElementById('fsStatModal').classList.remove('show')">
+  <div class="modal-box" style="max-width:480px;">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+      <h3 id="fsStatTitle" style="font-size:16px;">属性详情</h3>
+      <button class="btn" style="padding:4px 10px;min-height:32px;" onclick="document.getElementById('fsStatModal').classList.remove('show')">✕</button>
+    </div>
+    <div id="fsStatBody" style="font-size:13px;line-height:1.65;color:var(--text-sub);"></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:14px;">
+      <button class="btn primary" onclick="document.getElementById('fsStatModal').classList.remove('show')">关闭</button>
+    </div>
+  </div>
 </div>
 
 <!-- Fullscreen Swipeable Lightbox Pro (3-Slot Carousel + Pinch + Rotate + Gravity + Slideshow) -->
@@ -2784,6 +4140,26 @@ def index_page() -> str:
     </div>
     <div style="font-size:12px;color:var(--text-sub);margin-bottom:4px;font-weight:600;">精选配色风格</div>
     <div class="theme-grid">
+      <button class="palette-card featured" id="pal-hina" onclick="setPalette('hina', event)">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+            <svg class="ico" style="width:28px;height:28px;flex-shrink:0;"><use href="#ic-hina"/></svg>
+            <svg style="width:118px;height:46px;display:block;flex-shrink:0;"><use href="#ic-pp-logo"/></svg>
+          </div>
+          <span style="font-size:10.5px;font-weight:700;padding:3px 9px;border-radius:99px;white-space:nowrap;flex-shrink:0;background:rgba(77,220,200,.22);color:var(--accent-text);border:1px solid rgba(77,220,200,.4);">默认</span>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <div style="font-size:13.5px;font-weight:700;color:var(--text);white-space:nowrap;">冰川日菜 · るんっ♪</div>
+          <span class="hina-five-dots" style="flex-shrink:0;">
+            <i style="background:#ff88b8;width:8px;height:8px;"></i>
+            <i style="background:#4ddcc8;width:8px;height:8px;"></i>
+            <i style="background:#f7d266;width:8px;height:8px;"></i>
+            <i style="background:#8ad97b;width:8px;height:8px;"></i>
+            <i style="background:#b8a8f8;width:8px;height:8px;"></i>
+          </span>
+        </div>
+        <div style="font-size:11px;color:var(--text-sub);margin-top:3px;">波点顶栏 · 45° 糖果斜纹 · 官方花体徽标</div>
+      </button>
       <button class="palette-card" id="pal-obsidian" onclick="setPalette('obsidian', event)">
         <div class="swatch-row"><span class="swatch" style="background:#0d0f12;"></span><span class="swatch" style="background:#f4f5f7;"></span><span class="swatch" style="background:#3b82f6;"></span></div>
         <div style="font-size:13px;font-weight:600;color:var(--text);">石墨影棚</div>
@@ -2897,19 +4273,46 @@ let expandedYears = new Set();
 let viewMode = 'grid';
 let browseMode = 'tag'; /* 'tag' (flat multi-tag aggregation) | 'folder' (physical directory tree) */
 let browseFolderPath = '';
+let browseParentDir = '';
+let browseCanWrite = false;
+let browseRecursive = false;
+let browseKindFilter = '';
 let browseSubfolders = [];
 let browseBreadcrumbs = [];
 let currentSort = 'time_desc';
 let selectMode = false;
 let selectedIds = new Set();
+let selectedFolderPaths = new Set();
+let fsClipboard = null; /* {mode: 'cut'|'copy', asset_ids: number[], folder_paths: string[]} */
 let timer = null;
 let assetsAbort = null;
 let tagsAbort = null;
 let lastItems = [];
 let currentOffset = 0;
+let currentCursor = '';
 let currentTotal = 0;
 let isLoadingMore = false;
 const PAGE_SIZE = 150;
+
+/* Client-side LRU cache for 0ms back/forward Folder View navigation */
+const browseClientCache = new Map();
+const BROWSE_CACHE_MAX = 40;
+function _browseCacheSet(key, val){
+  if(browseClientCache.has(key)) browseClientCache.delete(key);
+  browseClientCache.set(key, val);
+  if(browseClientCache.size > BROWSE_CACHE_MAX){
+    browseClientCache.delete(browseClientCache.keys().next().value);
+  }
+}
+function clearBrowseClientCache(){ browseClientCache.clear(); }
+
+function _escHtml(s){
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function _escJs(s){
+  return String(s ?? '').replace(/\\/g,'\\\\').replace(/'/g,"\\'").replace(/"/g,'&quot;');
+}
+function _isMobileViewport(){ return window.innerWidth < 960 || window.matchMedia('(pointer: coarse)').matches; }
 
 /* Lightbox state */
 let lbIdx = -1;
@@ -2920,8 +4323,12 @@ let lbLastTap = 0;
 
 /* ================= THEME & PALETTE ENGINE ================= */
 const mediaDark = window.matchMedia('(prefers-color-scheme: dark)');
+if(!localStorage.getItem('mh_v11_hina_init')){
+  localStorage.setItem('mh_palette', 'hina');
+  localStorage.setItem('mh_v11_hina_init', '1');
+}
 let themeMode = localStorage.getItem('mh_mode') || 'auto';
-let themePalette = localStorage.getItem('mh_palette') || 'obsidian';
+let themePalette = localStorage.getItem('mh_palette') || 'hina';
 
 let _lastStatusColor = '';
 function syncStatusBarColor(forceRepaint=false){
@@ -2960,7 +4367,7 @@ function applyTheme(forceStatusRepaint=false){
     const el = document.getElementById('mode' + m);
     if(el) el.classList.toggle('primary', themeMode === m.toLowerCase());
   });
-  ['obsidian','nordic','gallery','emerald'].forEach(p => {
+  ['hina','obsidian','nordic','gallery','emerald'].forEach(p => {
     const el = document.getElementById('pal-' + p);
     if(el) el.classList.toggle('active', themePalette === p);
   });
@@ -2983,6 +4390,31 @@ function runCircularThemeTransition(ev, mutateFn){
 }
 function setThemeMode(m, ev){ runCircularThemeTransition(ev, ()=>{ themeMode = m; localStorage.setItem('mh_mode', m); applyTheme(true); }); }
 function setPalette(p, ev){ runCircularThemeTransition(ev, ()=>{ themePalette = p; localStorage.setItem('mh_palette', p); applyTheme(true); }); }
+function quickToggleLightDark(ev){
+  const cur = document.documentElement.getAttribute('data-theme') || 'light';
+  setThemeMode(cur === 'dark' ? 'light' : 'dark', ev);
+}
+function scrollBackToTop(btn){
+  if(btn){
+    btn.classList.remove('spinning');
+    void btn.offsetWidth;
+    btn.classList.add('spinning');
+  }
+  if(window.innerWidth < 960) window.scrollTo({top: 0, behavior: 'smooth'});
+  else { const ms = document.getElementById('mainStage'); if(ms) ms.scrollTo({top: 0, behavior: 'smooth'}); }
+}
+(function initBackToTopWatcher(){
+  const syncBtn = () => {
+    const btn = document.getElementById('btnBackToTop');
+    if(!btn) return;
+    const ms = document.getElementById('mainStage');
+    const y = window.innerWidth < 960 ? (window.scrollY || document.documentElement.scrollTop || 0) : (ms ? ms.scrollTop : 0);
+    btn.classList.toggle('show', y > 360);
+  };
+  window.addEventListener('scroll', syncBtn, {passive:true});
+  const ms = document.getElementById('mainStage');
+  if(ms) ms.addEventListener('scroll', syncBtn, {passive:true});
+})();
 function openThemeModal(){ applyTheme(false); document.getElementById('themeModal').classList.add('show'); }
 mediaDark.addEventListener('change', ()=>{ if(themeMode === 'auto') applyTheme(true); });
 /* Bulletproof PWA resume status-bar color sync (immediate + 140ms post-activity-transition) */
@@ -2996,14 +4428,20 @@ window.addEventListener('focus', _onAppResume);
 applyTheme(true);
 
 /* ================= GENERAL CONTROLS ================= */
-function debouncedLoad(){ clearTimeout(timer); timer = setTimeout(()=>loadAssets(false), 180); }
+function debouncedLoad(){
+  clearTimeout(timer);
+  timer = setTimeout(()=>{
+    if(browseMode === 'folder') loadFolderBrowse(false);
+    else loadAssets(false);
+  }, 150);
+}
 function toggleMobileSidebar(){ document.getElementById('sidebar').classList.toggle('mobile-collapsed'); }
 
 function setViewMode(mode, cardPx, btnId){
   viewMode = mode;
   if(cardPx > 0) document.documentElement.style.setProperty('--card-min', cardPx + 'px');
   ['vSmall','vMed','vLarge','vList'].forEach(id => document.getElementById(id).classList.toggle('on', id === btnId));
-  renderContent();
+  renderContent(-1);
 }
 
 function onSortChange(){
@@ -3026,7 +4464,8 @@ async function switchSpace(space, keepFolders=false){
     selectedFolders.clear();
     if(space === 'shoot' && defaultShootFolder) selectedFolders.add(defaultShootFolder);
   }
-  includeTags.clear(); excludeTags.clear(); selectedIds.clear();
+  includeTags.clear(); excludeTags.clear(); selectedIds.clear(); selectedFolderPaths.clear();
+  updateSelCount();
   document.getElementById('tabShoot').className = space==='shoot' ? 'seg-btn active-shoot' : 'seg-btn';
   document.getElementById('tabPrivate').className = space==='private' ? 'seg-btn active-priv' : 'seg-btn';
   if(browseMode === 'folder'){
@@ -3040,25 +4479,41 @@ async function switchSpace(space, keepFolders=false){
 }
 
 /* ================= PARALLEL VIEW SWITCHER: TAG VIEW <-> FOLDER VIEW ================= */
+function syncFolderCrudChrome(){
+  const isF = browseMode === 'folder';
+  const bar = document.getElementById('folderActionBar');
+  const fab = document.getElementById('fsMobileFab');
+  const deskBtns = document.getElementById('fsDesktopWriteBtns');
+  const batchFs = document.getElementById('batchFsBtns');
+  const qEl = document.getElementById('q');
+  if(bar) bar.classList.toggle('show', isF);
+  if(deskBtns) deskBtns.style.opacity = browseCanWrite ? '1' : '.45';
+  if(fab) fab.classList.toggle('show', isF && browseCanWrite && !selectMode);
+  if(batchFs) batchFs.style.display = isF ? 'inline-flex' : 'none';
+  if(qEl) qEl.placeholder = isF ? (browseRecursive ? '在当前目录及子目录中极速搜索...' : '筛选当前文件夹内的文件与子文件夹...') : '搜索文件名 / 目录 / 标签...';
+  syncClipboardBanner();
+}
+
 async function setBrowseMode(mode){
   if(browseMode === mode) return;
   browseMode = mode;
   document.getElementById('btnModeTag').classList.toggle('on', mode === 'tag');
   document.getElementById('btnModeFolder').classList.toggle('on', mode === 'folder');
-  selectedIds.clear(); updateSelCount();
+  selectedIds.clear(); selectedFolderPaths.clear(); updateSelCount();
+  closeContextMenu(); closeMobileActionSheet();
 
   if(mode === 'folder'){
-    /* Start from the currently selected folder if exactly 1 is active, else space root */
     if(selectedFolders.size === 1){
       browseFolderPath = [...selectedFolders][0];
     } else {
       browseFolderPath = currentSpace === 'shoot' ? shootPrefix : '';
     }
     document.getElementById('activeFoldersBar').classList.remove('show');
+    syncFolderCrudChrome();
     await loadFolderBrowse(false);
   } else {
-    /* Switching back to Tag View: carry over current browsed folder as active scope if inside a subfolder */
     document.getElementById('folderBreadcrumbBar').classList.remove('show');
+    syncFolderCrudChrome();
     if(browseFolderPath && browseFolderPath.toLowerCase() !== shootPrefix.toLowerCase()){
       selectedFolders = new Set([browseFolderPath]);
     }
@@ -3068,20 +4523,49 @@ async function setBrowseMode(mode){
   }
 }
 
+function setFolderKindFilter(kind){
+  browseKindFilter = kind;
+  const map = {'': 'fkAll', 'photo': 'fkPhoto', 'video': 'fkVideo', 'document': 'fkDoc'};
+  Object.entries(map).forEach(([k, id]) => {
+    const el = document.getElementById(id);
+    if(el) el.classList.toggle('on', k === kind);
+  });
+  if(browseMode === 'folder') loadFolderBrowse(false);
+}
+
+function toggleFolderRecursive(){
+  browseRecursive = !browseRecursive;
+  const btn = document.getElementById('btnFsRecursive');
+  if(btn) btn.classList.toggle('active', browseRecursive);
+  syncFolderCrudChrome();
+  if(browseMode === 'folder' && document.getElementById('q').value.trim()){
+    loadFolderBrowse(false);
+  }
+}
+
 function renderBreadcrumbs(){
   const bar = document.getElementById('folderBreadcrumbBar');
   if(browseMode !== 'folder'){ bar.classList.remove('show'); return; }
+  const backBtn = browseBreadcrumbs.length > 1
+    ? `<button class="btn" style="min-height:28px;padding:3px 10px;font-size:12px;" onclick="navigateFolder('${_escJs(browseParentDir)}')">‹ 上一级</button>`
+    : '';
   const parts = browseBreadcrumbs.map((b, i) => {
     const isLast = i === browseBreadcrumbs.length - 1;
-    const esc = b.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const esc = _escJs(b.path);
+    const dropAttrs = (!isLast && b.path)
+      ? `ondragover="onFolderDragOver(event,this)" ondragleave="onFolderDragLeave(this)" ondrop="onFolderDrop(event,this,'${esc}')"`
+      : '';
     return (i > 0 ? '<span class="crumb-sep">›</span>' : '') +
-      `<span class="crumb-item ${isLast ? 'curr' : ''}" title="${b.path || b.name}" onclick="navigateFolder('${esc}')">${b.name}</span>`;
+      `<span class="crumb-item ${isLast ? 'curr' : ''}" title="${_escHtml(b.path || b.name)}" ${dropAttrs} onclick="navigateFolder('${esc}')">${_escHtml(b.name)}</span>`;
   }).join('');
   const canBookmark = browseFolderPath && browseFolderPath.toLowerCase() !== shootPrefix.toLowerCase();
   const bmBtn = canBookmark
-    ? `<button class="btn gold" style="margin-left:auto;min-height:28px;padding:3px 10px;font-size:11.5px;" onclick="bookmarkBrowseFolder()"><svg class="ico ico-sm"><use href="#ic-star"/></svg>收藏此目录</button>`
+    ? `<button class="btn gold" style="margin-left:auto;min-height:28px;padding:3px 10px;font-size:11.5px;" onclick="bookmarkBrowseFolder()"><svg class="ico ico-sm"><use href="#ic-star"/></svg>收藏</button>`
+    : '<span style="margin-left:auto;"></span>';
+  const curMenuBtn = browseCanWrite
+    ? `<button class="btn" style="min-height:28px;padding:3px 10px;font-size:12px;" onclick="openCurrentDirActions(event)" title="当前目录操作">⋯</button>`
     : '';
-  bar.innerHTML = parts + bmBtn;
+  bar.innerHTML = backBtn + parts + bmBtn + curMenuBtn;
   bar.classList.add('show');
 }
 
@@ -3096,9 +4580,11 @@ async function bookmarkBrowseFolder(){
     body:JSON.stringify({space: currentSpace, name: name.trim(), folders: [browseFolderPath]})
   });
   await loadBookmarks();
+  showGlobalToast('已收藏路径：' + name.trim());
 }
 
 async function navigateFolder(pathStr, pushHist=true){
+  closeContextMenu(); closeMobileActionSheet();
   if(browseMode !== 'folder'){
     browseMode = 'folder';
     document.getElementById('btnModeTag').classList.toggle('on', false);
@@ -3109,49 +4595,94 @@ async function navigateFolder(pathStr, pushHist=true){
     pushOverlayHistory('folder_nav');
   }
   browseFolderPath = pathStr;
-  selectedIds.clear(); updateSelCount();
+  selectedIds.clear(); selectedFolderPaths.clear(); updateSelCount();
   await loadFolderBrowse(false);
   if(window.innerWidth < 960) window.scrollTo(0, 0);
   else { const ms = document.getElementById('mainStage'); if(ms) ms.scrollTop = 0; }
 }
 
-async function loadFolderBrowse(append=false){
+function _buildBrowseParams(dirPath, offsetVal, cursorVal){
+  const params = new URLSearchParams();
+  params.set('space', currentSpace);
+  params.set('dir', dirPath);
+  params.set('sort', currentSort);
+  params.set('limit', String(PAGE_SIZE));
+  if(cursorVal) params.set('cursor', cursorVal);
+  else params.set('offset', String(offsetVal));
+  const q = document.getElementById('q').value.trim();
+  if(q) params.set('q', q);
+  if(browseRecursive && q) params.set('recursive', 'true');
+  if(browseKindFilter) params.set('kind', browseKindFilter);
+  return params;
+}
+
+function _applyBrowsePayload(data, append){
+  const prevLen = lastItems.length;
+  browseFolderPath = data.current_dir || '';
+  browseParentDir = data.parent_dir || '';
+  browseCanWrite = !!data.can_write;
+  browseBreadcrumbs = data.breadcrumbs || [];
+  browseSubfolders = data.subfolders || [];
+  currentTotal = data.total || 0;
+  currentCursor = data.next_cursor || '';
+  lastItems = append ? lastItems.concat(data.items || []) : (data.items || []);
+
+  renderBreadcrumbs();
+  syncFolderCrudChrome();
+  const subCnt = browseSubfolders.length;
+  const ftsTag = data.fts_used ? ' · ⚡FTS5' : '';
+  document.getElementById('statText').textContent = `${subCnt} 个文件夹 · ${currentTotal.toLocaleString()} 个文件${ftsTag}`;
+  renderContent(append ? prevLen : -1);
+  document.getElementById('loadMoreWrap').style.display = lastItems.length < currentTotal ? 'block' : 'none';
+}
+
+async function loadFolderBrowse(append=false, bypassClientCache=false){
   if(!append){
     if(assetsAbort) assetsAbort.abort();
     assetsAbort = new AbortController();
     currentOffset = 0;
+    currentCursor = '';
     lastItems = [];
   } else {
     if(isLoadingMore) return;
     isLoadingMore = true;
   }
-  const params = new URLSearchParams();
-  params.set('space', currentSpace);
-  params.set('dir', browseFolderPath);
-  params.set('sort', currentSort);
-  params.set('limit', String(PAGE_SIZE));
-  params.set('offset', String(currentOffset));
+  const params = _buildBrowseParams(browseFolderPath, currentOffset, append ? currentCursor : '');
+  const qs = params.toString();
+
+  /* 0ms instant paint from client LRU cache on non-append navigation */
+  if(!append && !bypassClientCache && browseClientCache.has(qs)){
+    _applyBrowsePayload(browseClientCache.get(qs), false);
+    isLoadingMore = false;
+    return;
+  }
 
   try {
-    const res = await fetch('/api/browse?' + params.toString(), {signal: assetsAbort ? assetsAbort.signal : undefined});
+    const res = await fetch('/api/browse?' + qs, {signal: assetsAbort ? assetsAbort.signal : undefined});
     const data = await res.json();
-    browseFolderPath = data.current_dir || '';
-    browseBreadcrumbs = data.breadcrumbs || [];
-    browseSubfolders = data.subfolders || [];
-    currentTotal = data.total || 0;
-    lastItems = append ? lastItems.concat(data.items || []) : (data.items || []);
-
-    renderBreadcrumbs();
-    const subCnt = browseSubfolders.length;
-    document.getElementById('statText').textContent = `${subCnt} 个子文件夹 · ${currentTotal.toLocaleString()} 个直属文件`;
-    renderContent();
-    document.getElementById('loadMoreWrap').style.display = lastItems.length < currentTotal ? 'block' : 'none';
+    if(!append) _browseCacheSet(qs, data);
+    _applyBrowsePayload(data, append);
   } catch(e){
     if(e.name !== 'AbortError') console.error(e);
   } finally {
     isLoadingMore = false;
   }
 }
+
+/* PC Hover Intent Prefetch: warm folder browse payload on 140ms hover for 0ms click */
+let _hoverPrefetchTimer = null;
+function prefetchFolderOnHover(pathStr){
+  if(_isMobileViewport() || !pathStr) return;
+  clearTimeout(_hoverPrefetchTimer);
+  _hoverPrefetchTimer = setTimeout(()=>{
+    const qs = _buildBrowseParams(pathStr, 0, '').toString();
+    if(browseClientCache.has(qs)) return;
+    fetch('/api/browse?' + qs).then(r => r.ok ? r.json() : null).then(d => {
+      if(d) _browseCacheSet(qs, d);
+    }).catch(()=>{});
+  }, 140);
+}
+function cancelFolderPrefetch(){ clearTimeout(_hoverPrefetchTimer); }
 
 /* ================= BOOKMARKS (SYNCED TO MOBILE STRIP + DESKTOP SIDEBAR + MODAL) ================= */
 function renderBookmarksUI(){
@@ -3442,13 +4973,13 @@ function renderTimeTree(items){
       const mLabel = m.tag.split('/')[2];
       return `<span class="${mCls}" onclick="toggleTag('${m.tag}')">${mLabel} (${m.count})</span>`;
     }).join('');
-    return `<div class="time-year-node">
+    return `<div class="time-year-node" data-year-node="${y}">
       <div class="time-year-row">
-        <span class="tree-arrow" onclick="toggleYearNode('${y}')">${isOpen ? '▾' : '▸'}</span>
+        <span class="tree-arrow ${isOpen ? 'open' : ''}" onclick="toggleYearNode('${y}')">▸</span>
         <span class="${yCls}" onclick="toggleTag('${node.tag}')">${y}年 (${node.count})</span>
         <span style="font-size:11px;color:var(--text-faint);margin-left:auto;cursor:pointer;" onclick="toggleYearNode('${y}')">${node.months.length}个月</span>
       </div>
-      <div class="time-months ${isOpen ? 'open' : ''}">${monthsHtml}</div>
+      <div class="time-months-wrap ${isOpen ? 'open' : ''}"><div class="time-months-inner"><div class="time-months">${monthsHtml}</div></div></div>
     </div>`;
   }).join('') + `</div>`;
 }
@@ -3471,9 +5002,18 @@ function renderTagPanel(){
   }).join('') || '<div style="font-size:12px;color:var(--text-sub);">当前范围暂无已索引标签</div>';
 }
 
-/* Instant 0ms local toggle - NO redundant /api/tags fetch! */
+/* Instant 0ms local surgical DOM toggle for smooth CSS grid-row accordion (zero panel rebuild) */
 function toggleYearNode(y){
-  if(expandedYears.has(y)) expandedYears.delete(y); else expandedYears.add(y);
+  const willOpen = !expandedYears.has(y);
+  if(willOpen) expandedYears.add(y); else expandedYears.delete(y);
+  const nodeEl = document.querySelector(`.time-year-node[data-year-node="${y}"]`);
+  if(nodeEl){
+    const arrow = nodeEl.querySelector('.tree-arrow');
+    const wrap = nodeEl.querySelector('.time-months-wrap');
+    if(arrow) arrow.classList.toggle('open', willOpen);
+    if(wrap) wrap.classList.toggle('open', willOpen);
+    return;
+  }
   renderTagPanel();
 }
 
@@ -3505,22 +5045,25 @@ async function loadTags(){
   } catch(e){ if(e.name !== 'AbortError') console.error(e); }
 }
 
-/* ================= ASSETS LOADER ================= */
+/* ================= ASSETS LOADER (120Hz CURSOR PAGINATION + INCREMENTAL DOM APPEND) ================= */
 async function loadAssets(append=false){
   if(!append){
     if(assetsAbort) assetsAbort.abort();
     assetsAbort = new AbortController();
     currentOffset = 0;
+    currentCursor = '';
     lastItems = [];
   } else {
     if(isLoadingMore) return;
     isLoadingMore = true;
   }
+  const prevLen = lastItems.length;
   const params = new URLSearchParams();
   params.set('space', currentSpace);
   params.set('sort', currentSort);
   params.set('limit', String(PAGE_SIZE));
-  params.set('offset', String(currentOffset));
+  if(append && currentCursor) params.set('cursor', currentCursor);
+  else params.set('offset', String(currentOffset));
   selectedFolders.forEach(f => params.append('folders', f));
   includeTags.forEach(t => params.append('include', t));
   excludeTags.forEach(t => params.append('exclude', t));
@@ -3531,12 +5074,14 @@ async function loadAssets(append=false){
     const res = await fetch('/api/assets?' + params.toString(), {signal: assetsAbort ? assetsAbort.signal : undefined});
     const data = await res.json();
     currentTotal = data.total;
+    currentCursor = data.next_cursor || '';
     lastItems = append ? lastItems.concat(data.items) : data.items;
 
     const spLabel = currentSpace === 'shoot' ? '拍摄库' : '私人库';
     const scopeLabel = selectedFolders.size > 0 ? ` · ${selectedFolders.size}目录` : ' · 全库';
-    document.getElementById('statText').textContent = `${spLabel}${scopeLabel} · ${currentTotal.toLocaleString()} 项（已载入 ${lastItems.length}）`;
-    renderContent();
+    const ftsTag = data.fts_used ? ' · ⚡FTS5' : '';
+    document.getElementById('statText').textContent = `${spLabel}${scopeLabel} · ${currentTotal.toLocaleString()} 项（已载入 ${lastItems.length}）${ftsTag}`;
+    renderContent(append ? prevLen : -1);
     document.getElementById('loadMoreWrap').style.display = lastItems.length < currentTotal ? 'block' : 'none';
   } catch(e){
     if(e.name !== 'AbortError') console.error(e);
@@ -3552,101 +5097,201 @@ async function loadMore(){
   else await loadAssets(true);
 }
 
+function _isCutFolder(p){
+  return fsClipboard && fsClipboard.mode === 'cut' && fsClipboard.folder_paths.includes(p);
+}
+function _isCutFile(id){
+  return fsClipboard && fsClipboard.mode === 'cut' && fsClipboard.asset_ids.includes(id);
+}
+
 function renderSubfoldersHtml(){
   if(browseMode !== 'folder' || !browseSubfolders.length) return '';
   if(viewMode === 'list'){
-    const rows = browseSubfolders.map(sf => {
-      const esc = sf.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const rows = browseSubfolders.map((sf, sidx) => {
+      const esc = _escJs(sf.path);
+      const sel = selectedFolderPaths.has(sf.path) ? 'selected' : '';
+      const cut = _isCutFolder(sf.path) ? 'cut-dim' : '';
       const thumb = sf.cover_url
         ? `<img class="list-thumb" loading="lazy" decoding="async" src="${sf.cover_url}" />`
         : `<div class="list-thumb" style="display:flex;align-items:center;justify-content:center;"><svg class="ico"><use href="#ic-folder"/></svg></div>`;
-      return `<tr onclick="navigateFolder('${esc}')">
+      const dragAttrs = browseCanWrite
+        ? `draggable="true" ondragstart="onEntryDragStart(event,'folder','${esc}')" ondragover="onFolderDragOver(event,this)" ondragleave="onFolderDragLeave(this)" ondrop="onFolderDrop(event,this,'${esc}')"`
+        : '';
+      return `<tr class="${sel} ${cut}" data-folder-idx="${sidx}" data-folder-path="${_escHtml(sf.path)}" ${dragAttrs}
+        onclick="onFolderCardClick(event, ${sidx})"
+        onmouseenter="prefetchFolderOnHover('${esc}')" onmouseleave="cancelFolderPrefetch()"
+        oncontextmenu="openEntryContextMenu(event,'folder',${sidx})"
+        ontouchstart="startLongPress(event,'folder',${sidx})" ontouchmove="cancelLongPress(event)" ontouchend="cancelLongPress()">
         <td style="width:58px;">${thumb}</td>
-        <td style="font-weight:600;color:var(--text);">📁 ${sf.name}</td>
+        <td style="font-weight:600;color:var(--text);">📁 ${_escHtml(sf.name)}${sf.is_empty ? ' <span style="font-size:10.5px;color:var(--text-faint);font-weight:400;">(空)</span>' : ''}</td>
         <td style="color:var(--text-sub);">文件夹</td>
-        <td style="color:var(--text-sub);">目录</td>
+        <td style="color:var(--text-sub);">${sf.rel_path ? _escHtml(sf.rel_path) : '目录'}</td>
         <td style="text-align:right;color:var(--text-sub);">${sf.count.toLocaleString()} 项</td>
-        <td style="color:var(--text-faint);">›</td>
+        <td style="width:42px;text-align:right;"><button class="list-more-btn" onclick="event.stopPropagation();openEntryActionUI(event,'folder',${sidx})" title="更多操作">⋮</button></td>
       </tr>`;
     }).join('');
     return `<div class="section-divider"><svg class="ico ico-sm"><use href="#ic-folder"/></svg>子文件夹 (${browseSubfolders.length})</div>
       <table class="details-table"><tbody>${rows}</tbody></table>`;
   }
-  const cards = browseSubfolders.map(sf => {
-    const esc = sf.path.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const cards = browseSubfolders.map((sf, sidx) => {
+    const esc = _escJs(sf.path);
+    const sel = selectedFolderPaths.has(sf.path) ? ' selected' : '';
+    const cut = _isCutFolder(sf.path) ? ' cut-dim' : '';
     const cover = sf.cover_url
       ? `<img loading="lazy" decoding="async" src="${sf.cover_url}" />`
       : `<div class="folder-card-icon-empty"><svg class="ico"><use href="#ic-folder"/></svg></div>`;
-    return `<div class="folder-card" onclick="navigateFolder('${esc}')">
-      <div class="thumb-wrap">${cover}<span class="folder-badge"><svg class="ico ico-sm" style="width:12px;height:12px;"><use href="#ic-folder"/></svg>文件夹</span></div>
+    const dragAttrs = browseCanWrite
+      ? `draggable="true" ondragstart="onEntryDragStart(event,'folder','${esc}')" ondragover="onFolderDragOver(event,this)" ondragleave="onFolderDragLeave(this)" ondrop="onFolderDrop(event,this,'${esc}')"`
+      : '';
+    return `<div class="folder-card${sel}${cut}" data-folder-idx="${sidx}" data-folder-path="${_escHtml(sf.path)}" ${dragAttrs}
+      onclick="onFolderCardClick(event, ${sidx})"
+      onmouseenter="prefetchFolderOnHover('${esc}')" onmouseleave="cancelFolderPrefetch()"
+      oncontextmenu="openEntryContextMenu(event,'folder',${sidx})"
+      ontouchstart="startLongPress(event,'folder',${sidx})" ontouchmove="cancelLongPress(event)" ontouchend="cancelLongPress()">
+      <span class="card-sel-dot" onclick="event.stopPropagation();toggleFolderSelection(${sidx})">✓</span>
+      <button class="card-more-btn" onclick="event.stopPropagation();openEntryActionUI(event,'folder',${sidx})" title="文件夹操作">⋮</button>
+      <div class="thumb-wrap">${cover}</div>
       <div class="meta">
-        <div class="fname" title="${sf.path}">${sf.name}</div>
-        <div class="sub"><span>含子目录</span><span style="color:var(--gold-text);font-weight:600;">${sf.count.toLocaleString()} 项</span></div>
+        <div class="fname" title="${_escHtml(sf.path)}"><svg class="ico ico-sm" style="width:14px;height:14px;margin-right:4px;vertical-align:-2px;"><use href="#ic-folder"/></svg>${_escHtml(sf.name)}</div>
+        <div class="sub"><span>${sf.rel_path ? _escHtml(sf.rel_path) : (sf.is_empty ? '空目录' : '目录')}</span><span style="color:var(--gold-text);font-weight:600;">${sf.count.toLocaleString()} 项</span></div>
       </div>
     </div>`;
   }).join('');
   return `<div class="section-divider"><svg class="ico ico-sm"><use href="#ic-folder"/></svg>子文件夹 (${browseSubfolders.length})</div><div class="grid">${cards}</div>`;
 }
 
-function renderContent(){
+function _renderFileItemHtml(it, idx){
+  const sel = selectedIds.has(it.id) ? 'selected' : '';
+  const cut = _isCutFile(it.id) ? 'cut-dim' : '';
+  const stars = it.rating > 0 ? '★'.repeat(it.rating) : '';
+  const prio = idx < 12 ? 'fetchpriority="high"' : 'loading="lazy"';
+  const isF = browseMode === 'folder';
+  const dragAttr = (isF && browseCanWrite) ? `draggable="true" ondragstart="onEntryDragStart(event,'file',${it.id})"` : '';
+  const ctxAttrs = isF
+    ? `oncontextmenu="openEntryContextMenu(event,'file',${idx})" ontouchstart="startLongPress(event,'file',${idx})" ontouchmove="cancelLongPress(event)" ontouchend="cancelLongPress()"`
+    : '';
+
+  if(viewMode === 'list'){
+    const thumb = it.thumb_url ? `<img class="list-thumb" ${prio} decoding="async" src="${it.thumb_url}" />` : '';
+    const cal = it.time_calibrated ? ' <span style="color:var(--gold);font-size:10px;">[校准]</span>' : '';
+    const moreTd = isF ? `<td style="width:42px;text-align:right;"><button class="list-more-btn" onclick="event.stopPropagation();openEntryActionUI(event,'file',${idx})" title="更多操作">⋮</button></td>` : '';
+    return `<tr class="${sel} ${cut}" data-idx="${idx}" data-id="${it.id}" ${dragAttr} ${ctxAttrs} onclick="onCardClick(${idx})">
+      <td style="width:58px;">${thumb}</td>
+      <td style="font-weight:500;">${_escHtml(it.filename)}</td>
+      <td style="white-space:nowrap;color:var(--text-sub);">${_escHtml(it.capture_time)}${cal}</td>
+      <td style="white-space:nowrap;color:var(--text-sub);">${_escHtml(it.primary_kind)} (${_escHtml(it.ext)})</td>
+      <td style="white-space:nowrap;text-align:right;color:var(--text-sub);">${it.size_mb} MB</td>
+      <td class="item-stars-cell" style="white-space:nowrap;color:var(--gold);">${stars || '-'}</td>
+      ${moreTd}
+    </tr>`;
+  }
+
+  const thumb = it.thumb_url
+    ? `<img ${prio} decoding="async" src="${it.thumb_url}" />`
+    : `<div style="color:var(--text-faint);font-size:12px;">${_escHtml(it.ext)}</div>`;
+  const cal = it.time_calibrated ? `<span class="cal-badge">校准</span>` : '';
+  const moreBtn = isF ? `<button class="card-more-btn" onclick="event.stopPropagation();openEntryActionUI(event,'file',${idx})" title="文件操作">⋮</button>` : '';
+  return `<div class="card ${sel} ${cut}" data-idx="${idx}" data-id="${it.id}" ${dragAttr} ${ctxAttrs} onclick="onCardClick(${idx})">
+    <span class="card-sel-dot" onclick="event.stopPropagation();toggleFileSelection(${idx})">✓</span>
+    ${moreBtn}
+    <div class="thumb-wrap">${thumb}<span class="badge">${_escHtml(it.primary_kind)}</span>${cal}</div>
+    <div class="meta">
+      <div class="fname" title="${_escHtml(it.filename)}">${_escHtml(it.filename)}</div>
+      <div class="sub"><span>${_escHtml((it.capture_time || '').slice(0,10))}</span><span class="item-stars-cell" style="color:var(--gold-text)">${stars || (it.size_mb + ' MB')}</span></div>
+    </div>
+  </div>`;
+}
+
+/* 120Hz Incremental DOM Renderer: appendFromIdx >= 0 appends ONLY new nodes in O(page_size)! */
+function renderContent(appendFromIdx=-1){
   const box = document.getElementById('contentContainer');
+  if(appendFromIdx >= 0 && appendFromIdx < lastItems.length){
+    const target = document.getElementById(viewMode === 'list' ? 'itemsListBody' : 'itemsGridBox');
+    if(target){
+      let chunk = '';
+      for(let i = appendFromIdx; i < lastItems.length; i++){
+        chunk += _renderFileItemHtml(lastItems[i], i);
+      }
+      target.insertAdjacentHTML('beforeend', chunk);
+      return;
+    }
+  }
+
   const subHtml = renderSubfoldersHtml();
   const filesHeader = (browseMode === 'folder' && browseSubfolders.length && lastItems.length)
-    ? `<div class="section-divider">当前目录直属文件 (${currentTotal.toLocaleString()})</div>` : '';
+    ? `<div class="section-divider">${browseRecursive && document.getElementById('q').value.trim() ? '匹配文件' : '当前目录直属文件'} (${currentTotal.toLocaleString()})</div>` : '';
 
   if(!lastItems.length && browseMode === 'folder'){
-    box.innerHTML = subHtml || '<div style="padding:36px 16px;text-align:center;color:var(--text-sub);font-size:13px;">当前文件夹为空</div>';
+    const emptyHint = browseCanWrite
+      ? `<div style="padding:44px 16px;text-align:center;color:var(--text-sub);font-size:13px;">
+           <div style="margin-bottom:10px;"><svg class="ico" style="width:42px;height:42px;"><use href="#ic-folder"/></svg></div>
+           <div>当前文件夹为空${document.getElementById('q').value.trim() ? '（无匹配结果）' : ''}</div>
+           <div style="display:flex;gap:8px;justify-content:center;margin-top:14px;flex-wrap:wrap;">
+             <button class="btn primary" onclick="openCreateFolderModal()"><svg class="ico ico-sm"><use href="#ic-folder-plus"/></svg>新建文件夹</button>
+             <button class="btn" onclick="triggerFileUpload()"><svg class="ico ico-sm"><use href="#ic-upload"/></svg>上传文件</button>
+           </div>
+         </div>`
+      : '<div style="padding:36px 16px;text-align:center;color:var(--text-sub);font-size:13px;">当前文件夹为空</div>';
+    box.innerHTML = subHtml || emptyHint;
     return;
   }
 
+  let bodyHtml = '';
+  for(let i = 0; i < lastItems.length; i++){
+    bodyHtml += _renderFileItemHtml(lastItems[i], i);
+  }
+
   if(viewMode === 'list'){
-    const rows = lastItems.map((it, idx) => {
-      const sel = selectedIds.has(it.id) ? 'selected' : '';
-      const thumb = it.thumb_url ? `<img class="list-thumb" loading="lazy" decoding="async" src="${it.thumb_url}" />` : '';
-      const stars = it.rating > 0 ? '★'.repeat(it.rating) : '-';
-      const cal = it.time_calibrated ? ' <span style="color:var(--gold);font-size:10px;">[校准]</span>' : '';
-      return `<tr class="${sel}" data-idx="${idx}" onclick="onCardClick(${idx})">
-        <td style="width:58px;">${thumb}</td>
-        <td style="font-weight:500;">${it.filename}</td>
-        <td style="white-space:nowrap;color:var(--text-sub);">${it.capture_time}${cal}</td>
-        <td style="white-space:nowrap;color:var(--text-sub);">${it.primary_kind} (${it.ext})</td>
-        <td style="white-space:nowrap;text-align:right;color:var(--text-sub);">${it.size_mb} MB</td>
-        <td style="white-space:nowrap;color:var(--gold);">${stars}</td>
-      </tr>`;
-    }).join('');
+    const actTh = browseMode === 'folder' ? '<th style="width:42px;"></th>' : '';
     box.innerHTML = subHtml + filesHeader + `<table class="details-table">
-      <thead><tr><th>预览</th><th>文件名</th><th>时间</th><th>类型</th><th style="text-align:right;">大小</th><th>评分</th></tr></thead>
-      <tbody>${rows}</tbody>
+      <thead><tr><th>预览</th><th>文件名</th><th>时间</th><th>类型</th><th style="text-align:right;">大小</th><th>评分</th>${actTh}</tr></thead>
+      <tbody id="itemsListBody">${bodyHtml}</tbody>
     </table>`;
     return;
   }
 
-  box.innerHTML = subHtml + filesHeader + `<div class="grid">` + lastItems.map((it, idx) => {
-    const sel = selectedIds.has(it.id) ? 'card selected' : 'card';
-    const thumb = it.thumb_url ? `<img loading="lazy" decoding="async" src="${it.thumb_url}" />` : `<div style="color:var(--text-faint);font-size:12px;">${it.ext}</div>`;
-    const cal = it.time_calibrated ? `<span class="cal-badge">校准</span>` : '';
-    const stars = it.rating > 0 ? '★'.repeat(it.rating) : '';
-    return `<div class="${sel}" data-idx="${idx}" onclick="onCardClick(${idx})">
-      <div class="thumb-wrap">${thumb}<span class="badge">${it.primary_kind}</span>${cal}</div>
-      <div class="meta">
-        <div class="fname" title="${it.filename}">${it.filename}</div>
-        <div class="sub"><span>${it.capture_time.slice(0,10)}</span><span style="color:var(--gold-text)">${stars || it.size_mb+' MB'}</span></div>
-      </div>
-    </div>`;
-  }).join('') + `</div>`;
+  box.innerHTML = subHtml + filesHeader + `<div class="grid" id="itemsGridBox">${bodyHtml}</div>`;
 }
 
-/* ================= BATCH MODE ================= */
-function toggleSelectMode(){
-  selectMode = !selectMode;
-  selectedIds.clear();
+/* ================= O(1) SURGICAL DOM PATCHING + BATCH MODE ================= */
+function patchFileSelectionInDom(idx, isSel){
+  const el = document.querySelector(`[data-idx="${idx}"]`);
+  if(el) el.classList.toggle('selected', isSel);
+}
+function patchFolderSelectionInDom(sidx, isSel){
+  const el = document.querySelector(`[data-folder-idx="${sidx}"]`);
+  if(el) el.classList.toggle('selected', isSel);
+}
+function patchItemRatingInDom(id, rating){
+  const it = lastItems.find(x => x.id === id);
+  const el = document.querySelector(`[data-id="${id}"] .item-stars-cell`);
+  if(el && it){
+    const stars = rating > 0 ? '★'.repeat(rating) : '';
+    el.textContent = viewMode === 'list' ? (stars || '-') : (stars || (it.size_mb + ' MB'));
+  }
+}
+
+function toggleSelectMode(forceState){
+  selectMode = typeof forceState === 'boolean' ? forceState : !selectMode;
+  if(!selectMode){ selectedIds.clear(); selectedFolderPaths.clear(); }
+  document.body.classList.toggle('in-select-mode', selectMode);
   document.getElementById('btnSelect').classList.toggle('active', selectMode);
   document.getElementById('batchBar').classList.toggle('show', selectMode);
   updateSelCount();
-  renderContent();
+  syncFolderCrudChrome();
+  if(!selectMode){
+    document.querySelectorAll('.selected').forEach(el => el.classList.remove('selected'));
+  }
 }
+
 function updateSelCount(){
-  document.getElementById('selCount').textContent = `已选 ${selectedIds.size} 项`;
+  const totalSel = selectedIds.size + selectedFolderPaths.size;
+  const parts = [];
+  if(selectedFolderPaths.size > 0) parts.push(`${selectedFolderPaths.size} 文件夹`);
+  if(selectedIds.size > 0) parts.push(`${selectedIds.size} 文件`);
+  document.getElementById('selCount').textContent = totalSel > 0 ? `已选 ${parts.join(' · ')}` : '已选 0 项';
+  const renBtn = document.getElementById('btnBatchRename');
+  if(renBtn) renBtn.style.display = totalSel === 1 ? 'inline-flex' : 'none';
   const cmpBtn = document.getElementById('btnCompare');
   if(cmpBtn){
     cmpBtn.classList.toggle('primary', selectedIds.size === 2);
@@ -3654,12 +5299,44 @@ function updateSelCount(){
   }
 }
 
+function toggleFileSelection(idx){
+  const it = lastItems[idx];
+  if(!it) return;
+  if(!selectMode) toggleSelectMode(true);
+  const nextSel = !selectedIds.has(it.id);
+  if(nextSel) selectedIds.add(it.id); else selectedIds.delete(it.id);
+  patchFileSelectionInDom(idx, nextSel);
+  updateSelCount();
+}
+
+function toggleFolderSelection(sidx){
+  const sf = browseSubfolders[sidx];
+  if(!sf) return;
+  if(!selectMode) toggleSelectMode(true);
+  const nextSel = !selectedFolderPaths.has(sf.path);
+  if(nextSel) selectedFolderPaths.add(sf.path); else selectedFolderPaths.delete(sf.path);
+  patchFolderSelectionInDom(sidx, nextSel);
+  updateSelCount();
+}
+
+function onFolderCardClick(ev, sidx){
+  if(_longPressFired){ _longPressFired = false; return; }
+  const sf = browseSubfolders[sidx];
+  if(!sf) return;
+  if(selectMode || (ev && (ev.ctrlKey || ev.metaKey))){
+    toggleFolderSelection(sidx);
+    return;
+  }
+  navigateFolder(sf.path, true);
+}
+
 function onCardClick(idx){
+  if(_longPressFired){ _longPressFired = false; return; }
   const it = lastItems[idx];
   if(!it) return;
   if(selectMode){
-    if(selectedIds.has(it.id)) selectedIds.delete(it.id); else selectedIds.add(it.id);
-    updateSelCount(); renderContent(); return;
+    toggleFileSelection(idx);
+    return;
   }
   openLightbox(idx);
 }
@@ -5099,7 +6776,8 @@ async function setRating(id, rating){
   await fetch('/api/assets/tag', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({asset_ids:[id], rating})});
   const it = lastItems.find(x => x.id === id);
   if(it) _syncLocalRatingTag(it, rating);
-  renderContent();
+  patchItemRatingInDom(id, rating);
+  clearBrowseClientCache();
   loadTags();
   if(lbIdx >= 0 && lastItems[lbIdx] && lastItems[lbIdx].id === id){
     renderLbRateStrip(lastItems[lbIdx]);
@@ -5116,8 +6794,9 @@ async function applyBatchRating(rating){
   ids.forEach(id => {
     const it = lastItems.find(x => x.id === id);
     if(it) _syncLocalRatingTag(it, rating);
+    patchItemRatingInDom(id, rating);
   });
-  renderContent();
+  clearBrowseClientCache();
   await loadTags();
 }
 async function addSingleTag(id){
@@ -5282,6 +6961,1009 @@ async function openQrModal(){
   document.getElementById('qrModal').classList.add('show');
 }
 
+/* ================= v1.1 FOLDER VIEW CRUD + PC/MOBILE INTERACTION ENGINE ================= */
+let _globalToastTimer = null;
+let _toastUndoTrashId = '';
+function showGlobalToast(msg, undoTrashId=''){
+  const el = document.getElementById('globalToast');
+  const txt = document.getElementById('globalToastText');
+  const btn = document.getElementById('globalToastUndo');
+  if(!el || !txt) return;
+  txt.textContent = msg;
+  _toastUndoTrashId = undoTrashId || '';
+  if(btn) btn.style.display = _toastUndoTrashId ? 'inline-flex' : 'none';
+  el.classList.add('show');
+  clearTimeout(_globalToastTimer);
+  _globalToastTimer = setTimeout(()=>{
+    el.classList.remove('show');
+    _toastUndoTrashId = '';
+  }, _toastUndoTrashId ? 8500 : 2800);
+}
+
+async function triggerToastUndo(){
+  if(!_toastUndoTrashId) return;
+  const tid = _toastUndoTrashId;
+  _toastUndoTrashId = '';
+  document.getElementById('globalToast').classList.remove('show');
+  const res = await fetch('/api/fs/restore', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({trash_id: tid, space: currentSpace})
+  });
+  const data = await res.json();
+  if(!res.ok){ showGlobalToast('撤销失败：' + (data.detail || res.status)); return; }
+  clearBrowseClientCache();
+  await Promise.all([loadFolderBrowse(false, true), loadTags(), loadBookmarks()]);
+  showGlobalToast(`已恢复 ${data.restored_folders || 0} 个文件夹、${data.restored_files || 0} 个文件`);
+}
+
+async function refreshCurrentFolder(){
+  clearBrowseClientCache();
+  await fetch('/api/fs/refresh', {
+    method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({dir_path: browseFolderPath, space: currentSpace})
+  }).catch(()=>{});
+  await loadFolderBrowse(false, true);
+  showGlobalToast('目录已刷新');
+}
+
+/* ----- Create Folder / Create Note / Rename Modal ----- */
+let _fsPromptCtx = null;
+function _openFsPrompt(ctx){
+  _fsPromptCtx = ctx;
+  document.getElementById('fsPromptTitle').textContent = ctx.title;
+  document.getElementById('fsPromptHint').textContent = ctx.hint || '';
+  const inp = document.getElementById('fsPromptInput');
+  const ta = document.getElementById('fsPromptContent');
+  document.getElementById('fsPromptErr').textContent = '';
+  inp.value = ctx.defaultValue || '';
+  inp.placeholder = ctx.placeholder || '请输入名称...';
+  ta.style.display = ctx.showContent ? 'block' : 'none';
+  ta.value = ctx.defaultContent || '';
+  document.getElementById('fsPromptSubmitBtn').textContent = ctx.submitLabel || '确定';
+  document.getElementById('fsPromptModal').classList.add('show');
+  pushOverlayHistory('fs_prompt');
+  setTimeout(()=>{
+    inp.focus();
+    if(ctx.selectStem && inp.value.includes('.')){
+      inp.setSelectionRange(0, inp.value.lastIndexOf('.'));
+    } else {
+      inp.select();
+    }
+  }, 40);
+}
+function closeFsPromptModal(){
+  document.getElementById('fsPromptModal').classList.remove('show');
+  _fsPromptCtx = null;
+}
+function openCreateFolderModal(){
+  closeContextMenu(); closeMobileActionSheet();
+  if(!browseCanWrite){ showGlobalToast('当前路径不可写入，请先进入已挂载的目录'); return; }
+  _openFsPrompt({
+    kind:'create_folder',
+    title:'新建文件夹',
+    hint:'位置：' + browseFolderPath,
+    placeholder:'输入新文件夹名称（如 202605_精修）',
+    submitLabel:'创建',
+  });
+}
+function openCreateFileModal(){
+  closeContextMenu(); closeMobileActionSheet();
+  if(!browseCanWrite){ showGlobalToast('当前路径不可写入，请先进入已挂载的目录'); return; }
+  _openFsPrompt({
+    kind:'create_file',
+    title:'新建文本 / Markdown 笔记',
+    hint:'位置：' + browseFolderPath,
+    defaultValue:'拍摄笔记.md',
+    placeholder:'文件名（例如 拍摄笔记.md）',
+    showContent:true,
+    selectStem:true,
+    submitLabel:'创建并保存',
+  });
+}
+function openRenameFolderModal(folderPath){
+  closeContextMenu(); closeMobileActionSheet();
+  const baseName = folderPath.split('\\').pop() || folderPath;
+  _openFsPrompt({
+    kind:'rename_folder',
+    folderPath,
+    title:'重命名文件夹',
+    hint:'路径：' + folderPath,
+    defaultValue:baseName,
+    submitLabel:'保存重命名',
+  });
+}
+function openRenameFileModal(asset){
+  closeContextMenu(); closeMobileActionSheet();
+  if(!asset) return;
+  _openFsPrompt({
+    kind:'rename_file',
+    assetId:asset.id,
+    title:'重命名文件（同步 .xmp）',
+    hint:'路径：' + asset.path,
+    defaultValue:asset.filename,
+    selectStem:true,
+    submitLabel:'保存重命名',
+  });
+}
+
+async function submitFsPromptModal(){
+  if(!_fsPromptCtx) return;
+  const ctx = _fsPromptCtx;
+  const nameVal = document.getElementById('fsPromptInput').value.trim();
+  const errEl = document.getElementById('fsPromptErr');
+  if(!nameVal){ errEl.textContent = '名称不能为空'; return; }
+  const btn = document.getElementById('fsPromptSubmitBtn');
+  btn.disabled = true;
+  errEl.textContent = '';
+  try {
+    let url = '', payload = {};
+    if(ctx.kind === 'create_folder'){
+      url = '/api/fs/folder';
+      payload = {parent_dir: browseFolderPath, name: nameVal, space: currentSpace};
+    } else if(ctx.kind === 'create_file'){
+      url = '/api/fs/file';
+      payload = {parent_dir: browseFolderPath, filename: nameVal, content: document.getElementById('fsPromptContent').value, space: currentSpace};
+    } else if(ctx.kind === 'rename_folder'){
+      url = '/api/fs/rename';
+      payload = {target_type: 'folder', folder_path: ctx.folderPath, new_name: nameVal, space: currentSpace};
+    } else if(ctx.kind === 'rename_file'){
+      url = '/api/fs/rename';
+      payload = {target_type: 'file', asset_id: ctx.assetId, new_name: nameVal, space: currentSpace};
+    }
+    const res = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const data = await res.json();
+    if(!res.ok){ errEl.textContent = data.detail || ('操作失败: ' + res.status); return; }
+    closeFsPromptModal();
+    clearBrowseClientCache();
+    await loadFolderBrowse(false, true);
+    if(ctx.kind === 'rename_folder') loadBookmarks();
+    showGlobalToast(ctx.kind === 'create_folder' ? `已创建文件夹「${nameVal}」` : (ctx.kind === 'create_file' ? `已创建文件「${nameVal}」` : `已重命名为「${nameVal}」`));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ----- Multi-File Streaming Upload (Button + Drag & Drop with Live Progress) ----- */
+function triggerFileUpload(){
+  closeContextMenu(); closeMobileActionSheet();
+  if(!browseCanWrite){ showGlobalToast('当前路径不可写入，请先进入具体目录'); return; }
+  const inp = document.getElementById('fsUploadInput');
+  inp.value = '';
+  inp.click();
+}
+function handleFileInputUpload(inp){
+  if(inp && inp.files && inp.files.length){
+    uploadFilesToDir(inp.files, browseFolderPath);
+  }
+}
+function uploadFilesToDir(fileList, targetDir){
+  if(!fileList || !fileList.length || !targetDir) return;
+  const fd = new FormData();
+  fd.append('target_dir', targetDir);
+  fd.append('space', currentSpace);
+  fd.append('conflict', 'rename');
+  let totalBytes = 0;
+  for(const f of fileList){
+    fd.append('files', f);
+    totalBytes += f.size || 0;
+  }
+  const banner = document.getElementById('fsUploadBanner');
+  const titleEl = document.getElementById('fsUploadTitle');
+  const subEl = document.getElementById('fsUploadSub');
+  const pctEl = document.getElementById('fsUploadPct');
+  const fillEl = document.getElementById('fsUploadFill');
+  banner.classList.add('show');
+  titleEl.textContent = `正在上传 ${fileList.length} 个文件...`;
+  subEl.textContent = `${(totalBytes / 1048576).toFixed(2)} MB → ${targetDir.split('\\').pop() || targetDir}`;
+  pctEl.textContent = '0%';
+  fillEl.style.width = '0%';
+
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', '/api/fs/upload', true);
+  xhr.upload.onprogress = e => {
+    if(e.lengthComputable){
+      const p = Math.min(99, Math.round((e.loaded / e.total) * 100));
+      pctEl.textContent = p + '%';
+      fillEl.style.width = p + '%';
+    }
+  };
+  xhr.onload = async () => {
+    fillEl.style.width = '100%';
+    pctEl.textContent = '100%';
+    setTimeout(()=> banner.classList.remove('show'), 900);
+    try {
+      const data = JSON.parse(xhr.responseText || '{}');
+      if(xhr.status >= 200 && xhr.status < 300){
+        clearBrowseClientCache();
+        await Promise.all([loadFolderBrowse(false, true), loadTags()]);
+        showGlobalToast(`成功上传 ${data.uploaded_count || 0} 个文件${data.errors && data.errors.length ? `（${data.errors.length} 个异常）` : ''}`);
+      } else {
+        showGlobalToast('上传失败：' + (data.detail || xhr.status));
+      }
+    } catch(err){
+      showGlobalToast('上传响应解析失败');
+    }
+  };
+  xhr.onerror = () => {
+    banner.classList.remove('show');
+    showGlobalToast('网络错误，上传中断');
+  };
+  xhr.send(fd);
+}
+
+/* ----- Clipboard (Cut / Copy / Paste across PC & Mobile) ----- */
+function setClipboardEntries(mode, assetIds, folderPaths){
+  closeContextMenu(); closeMobileActionSheet();
+  if(!assetIds.length && !folderPaths.length){ showGlobalToast('未选择任何项目'); return; }
+  fsClipboard = {mode, asset_ids:[...assetIds], folder_paths:[...folderPaths]};
+  syncClipboardBanner();
+  renderContent(-1);
+  const cnt = assetIds.length + folderPaths.length;
+  showGlobalToast(`已${mode === 'cut' ? '剪切' : '复制'} ${cnt} 项，导航至目标目录后点击粘贴`);
+}
+function setClipboardFromSelection(mode){
+  setClipboardEntries(mode, [...selectedIds], [...selectedFolderPaths]);
+  if(selectMode) toggleSelectMode(false);
+}
+function clearClipboard(){
+  fsClipboard = null;
+  syncClipboardBanner();
+  renderContent(-1);
+}
+function syncClipboardBanner(){
+  const ban = document.getElementById('fsClipBanner');
+  if(!ban) return;
+  if(!fsClipboard || browseMode !== 'folder'){
+    ban.classList.remove('show');
+    return;
+  }
+  const cnt = fsClipboard.asset_ids.length + fsClipboard.folder_paths.length;
+  const clipIco = fsClipboard.mode === 'cut' ? '#ic-cut' : '#ic-copy';
+  document.getElementById('fsClipText').innerHTML = `<svg class="ico ico-sm" style="margin-right:4px;"><use href="${clipIco}"/></svg>${fsClipboard.mode === 'cut' ? '已剪切' : '已复制'} ${cnt} 项`;
+  ban.classList.add('show');
+}
+async function pasteClipboardHere(){
+  if(!fsClipboard) return;
+  if(!browseCanWrite){ showGlobalToast('当前路径不可粘贴'); return; }
+  const mode = fsClipboard.mode === 'cut' ? 'move' : 'copy';
+  const payload = {
+    mode,
+    dest_dir: browseFolderPath,
+    asset_ids: fsClipboard.asset_ids,
+    folder_paths: fsClipboard.folder_paths,
+    conflict: 'rename',
+    space: currentSpace,
+  };
+  const res = await fetch('/api/fs/transfer', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if(!res.ok){ showGlobalToast('粘贴失败：' + (data.detail || res.status)); return; }
+  if(mode === 'move') fsClipboard = null;
+  syncClipboardBanner();
+  clearBrowseClientCache();
+  await Promise.all([loadFolderBrowse(false, true), loadBookmarks()]);
+  const doneCnt = (data.processed_files || 0) + (data.processed_folders || 0);
+  showGlobalToast(`已${mode === 'move' ? '移动' : '复制'} ${doneCnt} 项到当前目录${data.errors && data.errors.length ? ' · 部分失败' : ''}`);
+}
+
+/* ----- Interactive Move / Copy Destination Picker Modal ----- */
+let _fsMoveCtx = {mode:'move', asset_ids:[], folder_paths:[], dest_dir:''};
+let _fsMoveTreeRoots = [];
+let _fsMoveAllFolders = [];
+let _fsMoveExpanded = new Set();
+
+function setFsMoveMode(mode){
+  _fsMoveCtx.mode = mode;
+  document.getElementById('fsMoveTabMove').className = mode === 'move' ? 'seg-btn active-shoot' : 'seg-btn';
+  document.getElementById('fsMoveTabCopy').className = mode === 'copy' ? 'seg-btn active-shoot' : 'seg-btn';
+  document.getElementById('fsMoveConfirmBtn').textContent = mode === 'move' ? '确认移动到此处' : '确认复制到此处';
+}
+
+async function openFsMoveModal(mode, assetIds, folderPaths){
+  closeContextMenu(); closeMobileActionSheet();
+  if(!assetIds.length && !folderPaths.length){ showGlobalToast('请先选择文件或文件夹'); return; }
+  _fsMoveCtx = {mode, asset_ids:[...assetIds], folder_paths:[...folderPaths], dest_dir: browseFolderPath || shootPrefix};
+  setFsMoveMode(mode);
+  document.getElementById('fsMoveSummary').textContent = `待处理：${folderPaths.length} 个文件夹、${assetIds.length} 个文件`;
+  document.getElementById('fsMoveSearch').value = '';
+  document.getElementById('fsMoveTreeBox').innerHTML = '<div style="padding:14px;color:var(--text-sub);font-size:12px;">正在加载目录树...</div>';
+  document.getElementById('fsMoveModal').classList.add('show');
+  pushOverlayHistory('fs_move');
+
+  const res = await fetch('/api/folders?space=' + currentSpace);
+  const data = await res.json();
+  _fsMoveAllFolders = data.folders || [];
+  if(browseFolderPath && !_fsMoveAllFolders.some(x => x.path.toLowerCase() === browseFolderPath.toLowerCase())){
+    _fsMoveAllFolders.unshift({path: browseFolderPath, count: 0});
+  }
+  _fsMoveTreeRoots = buildFolderTree(_fsMoveAllFolders);
+  _fsMoveExpanded.clear();
+  if(_fsMoveTreeRoots.length === 1) _fsMoveExpanded.add(_fsMoveTreeRoots[0].key);
+  if(_fsMoveCtx.dest_dir){
+    const parts = _fsMoveCtx.dest_dir.replace(/\//g,'\\').split('\\');
+    for(let i = 2; i < parts.length; i++) _fsMoveExpanded.add(parts.slice(0,i).join('\\').toLowerCase());
+  }
+  renderFsMoveTree();
+}
+function openMoveModalFromSelection(mode){
+  openFsMoveModal(mode, [...selectedIds], [...selectedFolderPaths]);
+}
+function closeFsMoveModal(){ document.getElementById('fsMoveModal').classList.remove('show'); }
+function toggleFsMoveExpand(key){
+  if(_fsMoveExpanded.has(key)) _fsMoveExpanded.delete(key); else _fsMoveExpanded.add(key);
+  renderFsMoveTree();
+}
+function selectFsMoveDest(pathStr){
+  _fsMoveCtx.dest_dir = pathStr;
+  renderFsMoveTree();
+}
+function _renderFsMoveNodes(nodes, depth){
+  let html = '';
+  const curDestLow = (_fsMoveCtx.dest_dir || '').toLowerCase();
+  for(const n of nodes){
+    const hasKids = n.children.length > 0;
+    const isOpen = _fsMoveExpanded.has(n.key);
+    const isSel = n.path.toLowerCase() === curDestLow;
+    const escP = _escJs(n.path), escK = _escJs(n.key);
+    const pad = 8 + depth * 18;
+    html += `<div class="folder-row" style="padding-left:${pad}px;${isSel ? 'background:var(--accent-soft);border-left:3px solid var(--accent);' : ''}" onclick="selectFsMoveDest('${escP}')">
+      <span class="${hasKids ? 'ft-toggle' : 'ft-toggle leaf'}" onclick="event.stopPropagation();toggleFsMoveExpand('${escK}')">${isOpen ? '▾' : '▸'}</span>
+      <span class="folder-path" title="${_escHtml(n.path)}">📁 ${_escHtml(depth === 0 ? n.path : n.name)}</span>
+      <span class="folder-cnt">${typeof n.count === 'number' ? n.count.toLocaleString() + ' 项' : ''}</span>
+    </div>`;
+    if(hasKids && isOpen) html += _renderFsMoveNodes(n.children, depth + 1);
+  }
+  return html;
+}
+function renderFsMoveTree(){
+  const kw = document.getElementById('fsMoveSearch').value.trim().toLowerCase();
+  const box = document.getElementById('fsMoveTreeBox');
+  if(!kw){
+    box.innerHTML = _renderFsMoveNodes(_fsMoveTreeRoots, 0) || '<div style="padding:14px;color:var(--text-sub);font-size:12px;">暂无目标目录</div>';
+    return;
+  }
+  const curDestLow = (_fsMoveCtx.dest_dir || '').toLowerCase();
+  const matched = _fsMoveAllFolders.filter(f => f.path.toLowerCase().includes(kw)).slice(0, 150);
+  box.innerHTML = matched.map(f => {
+    const isSel = f.path.toLowerCase() === curDestLow;
+    return `<div class="folder-row" style="${isSel ? 'background:var(--accent-soft);border-left:3px solid var(--accent);' : ''}" onclick="selectFsMoveDest('${_escJs(f.path)}')">
+      <span class="folder-path" title="${_escHtml(f.path)}">📁 ${_escHtml(f.path)}</span>
+      <span class="folder-cnt">${f.count.toLocaleString()} 项</span>
+    </div>`;
+  }).join('') || '<div style="padding:14px;color:var(--text-sub);font-size:12px;">无匹配目录</div>';
+}
+async function createSubfolderInMoveModal(){
+  if(!_fsMoveCtx.dest_dir){ showGlobalToast('请先选择一个父目录'); return; }
+  const nm = prompt(`在 ${_fsMoveCtx.dest_dir} 下新建子文件夹：`);
+  if(!nm || !nm.trim()) return;
+  const res = await fetch('/api/fs/folder', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({parent_dir: _fsMoveCtx.dest_dir, name: nm.trim(), space: currentSpace})
+  });
+  const data = await res.json();
+  if(!res.ok){ alert('创建失败：' + (data.detail || res.status)); return; }
+  const np = data.folder.path;
+  _fsMoveAllFolders.push({path: np, count: 0});
+  _fsMoveTreeRoots = buildFolderTree(_fsMoveAllFolders);
+  _fsMoveExpanded.add(_fsMoveCtx.dest_dir.toLowerCase());
+  _fsMoveCtx.dest_dir = np;
+  renderFsMoveTree();
+}
+async function confirmFsMoveModal(){
+  if(!_fsMoveCtx.dest_dir){ showGlobalToast('请选择目标文件夹'); return; }
+  const btn = document.getElementById('fsMoveConfirmBtn');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/fs/transfer', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        mode: _fsMoveCtx.mode,
+        dest_dir: _fsMoveCtx.dest_dir,
+        asset_ids: _fsMoveCtx.asset_ids,
+        folder_paths: _fsMoveCtx.folder_paths,
+        conflict: document.getElementById('fsMoveConflict').value,
+        space: currentSpace,
+      })
+    });
+    const data = await res.json();
+    if(!res.ok){ alert('操作失败：' + (data.detail || res.status)); return; }
+    closeFsMoveModal();
+    if(selectMode) toggleSelectMode(false);
+    clearBrowseClientCache();
+    await Promise.all([loadFolderBrowse(false, true), loadBookmarks()]);
+    const cnt = (data.processed_files || 0) + (data.processed_folders || 0);
+    showGlobalToast(`已${_fsMoveCtx.mode === 'move' ? '移动' : '复制'} ${cnt} 项${data.errors && data.errors.length ? ' · ' + data.errors[0] : ''}`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ----- Safe Trash Delete Modal + 1-Click Undo + clip-path Hold-to-Confirm Permanent Delete ----- */
+let _fsDeleteCtx = {asset_ids:[], folder_paths:[]};
+let _fsHoldTimer = null;
+let _fsHoldCompleted = false;
+function _cancelDeleteHold(){
+  if(_fsHoldTimer){ clearTimeout(_fsHoldTimer); _fsHoldTimer = null; }
+  const btn = document.getElementById('fsDeleteConfirmBtn');
+  if(btn) btn.classList.remove('holding');
+}
+function syncDeleteConfirmMode(){
+  _cancelDeleteHold();
+  const perm = !!document.getElementById('fsDeletePermChk')?.checked;
+  const lbl = document.getElementById('fsDeleteBtnLabel');
+  const hint = document.getElementById('fsDeleteHoldHint');
+  if(lbl) lbl.textContent = perm ? '按住确认永久删除' : '移入回收站';
+  if(hint) hint.classList.toggle('show', perm);
+}
+function openFsDeleteModal(assetIds, folderPaths, labelText=''){
+  closeContextMenu(); closeMobileActionSheet();
+  if(!assetIds.length && !folderPaths.length){ showGlobalToast('未选择任何待删除项'); return; }
+  _fsDeleteCtx = {asset_ids:[...assetIds], folder_paths:[...folderPaths]};
+  document.getElementById('fsDeletePermChk').checked = false;
+  syncDeleteConfirmMode();
+  const desc = labelText
+    ? `确认删除「${labelText}」吗？`
+    : `确认删除选中的 ${folderPaths.length} 个文件夹与 ${assetIds.length} 个文件吗？`;
+  document.getElementById('fsDeleteSummary').textContent = desc + ' 默认会安全移入 .mediahub_trash 回收站，支持一键撤销恢复。';
+  document.getElementById('fsDeleteModal').classList.add('show');
+  pushOverlayHistory('fs_delete');
+}
+function openDeleteModalFromSelection(){
+  openFsDeleteModal([...selectedIds], [...selectedFolderPaths]);
+}
+function closeFsDeleteModal(){
+  _cancelDeleteHold();
+  document.getElementById('fsDeleteModal').classList.remove('show');
+}
+(function initDeleteHoldGuard(){
+  const btn = document.getElementById('fsDeleteConfirmBtn');
+  if(!btn) return;
+  const startHold = (e) => {
+    if(btn.disabled) return;
+    if(e.type === 'pointerdown' && e.button !== 0 && e.pointerType === 'mouse') return;
+    const perm = !!document.getElementById('fsDeletePermChk')?.checked;
+    if(!perm) return; /* Safe Trash uses instant click */
+    e.preventDefault();
+    _fsHoldCompleted = false;
+    _cancelDeleteHold();
+    btn.classList.add('holding');
+    _fsHoldTimer = setTimeout(()=>{
+      _fsHoldTimer = null;
+      _fsHoldCompleted = true;
+      btn.classList.remove('holding');
+      try { if(navigator.vibrate) navigator.vibrate(25); } catch(_){}
+      confirmFsDeleteModal();
+    }, 1400);
+  };
+  const stopHold = () => {
+    if(_fsHoldTimer){
+      _cancelDeleteHold();
+      const hint = document.getElementById('fsDeleteHoldHint');
+      if(hint){
+        hint.textContent = '已取消 · 如需彻底删除请按住 1.4 秒直至进度填满';
+        hint.classList.add('show');
+      }
+    }
+  };
+  btn.addEventListener('pointerdown', startHold);
+  btn.addEventListener('pointerup', stopHold);
+  btn.addEventListener('pointerleave', stopHold);
+  btn.addEventListener('pointercancel', stopHold);
+  btn.addEventListener('blur', stopHold);
+  btn.addEventListener('click', (e) => {
+    const perm = !!document.getElementById('fsDeletePermChk')?.checked;
+    if(!perm){
+      confirmFsDeleteModal();
+      return;
+    }
+    if(_fsHoldCompleted){ _fsHoldCompleted = false; return; }
+    e.preventDefault();
+    const hint = document.getElementById('fsDeleteHoldHint');
+    if(hint){
+      hint.textContent = '永久删除不可撤销，请按住按钮 1.4 秒直至填满';
+      hint.classList.add('show');
+    }
+  });
+})();
+async function confirmFsDeleteModal(){
+  const perm = document.getElementById('fsDeletePermChk').checked;
+  const btn = document.getElementById('fsDeleteConfirmBtn');
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/fs/delete', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({
+        asset_ids: _fsDeleteCtx.asset_ids,
+        folder_paths: _fsDeleteCtx.folder_paths,
+        permanent: perm,
+        space: currentSpace,
+      })
+    });
+    const data = await res.json();
+    if(!res.ok){ alert('删除失败：' + (data.detail || res.status)); return; }
+    closeFsDeleteModal();
+    if(selectMode) toggleSelectMode(false);
+    clearBrowseClientCache();
+    await Promise.all([loadFolderBrowse(false, true), loadTags(), loadBookmarks()]);
+    const cnt = (data.deleted_files || 0) + (data.deleted_folders || 0);
+    if(perm || !data.trash_id){
+      showGlobalToast(`已永久删除 ${cnt} 项`);
+    } else {
+      showGlobalToast(`已移入回收站（${cnt} 项）`, data.trash_id);
+    }
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ----- Folder / File Properties Modal ----- */
+async function openEntryStatModal(targetType, assetId, folderPath){
+  closeContextMenu(); closeMobileActionSheet();
+  const params = new URLSearchParams({target_type: targetType});
+  if(assetId != null) params.set('asset_id', String(assetId));
+  if(folderPath) params.set('folder_path', folderPath);
+  const res = await fetch('/api/fs/stat?' + params.toString());
+  const d = await res.json();
+  if(!res.ok){ showGlobalToast('读取属性失败：' + (d.detail || res.status)); return; }
+  document.getElementById('fsStatTitle').innerHTML = `<span style="display:inline-flex;align-items:center;gap:7px;"><svg class="ico"><use href="${targetType === 'folder' ? '#ic-folder' : '#ic-note'}"/></svg>${_escHtml((targetType === 'folder' ? '文件夹属性：' : '文件属性：') + d.name)}</span>`;
+  if(targetType === 'folder'){
+    const kinds = Object.entries(d.by_kind || {}).map(([k,v]) => `${k}: ${v}`).join(' · ') || '空目录';
+    const gb = d.total_mb >= 1024 ? `${(d.total_mb / 1024).toFixed(2)} GB` : `${d.total_mb} MB`;
+    document.getElementById('fsStatBody').innerHTML = `
+      <div><b>完整路径：</b><span style="word-break:break-all;">${_escHtml(d.path)}</span></div>
+      <div><b>磁盘状态：</b>${d.exists_on_disk ? '✅ 在线可读写' : '⚠️ 离线'}</div>
+      <div><b>直属子文件夹：</b>${d.direct_subfolders} 个</div>
+      <div><b>文件统计：</b>直属 ${d.direct_files.toLocaleString()} 个 · 含子目录共 ${d.total_files.toLocaleString()} 个</div>
+      <div><b>总占用空间：</b>${gb}</div>
+      <div><b>类型分布：</b>${_escHtml(kinds)}</div>`;
+  } else {
+    document.getElementById('fsStatBody').innerHTML = `
+      <div><b>完整路径：</b><span style="word-break:break-all;">${_escHtml(d.path)}</span></div>
+      <div><b>类型 / 扩展名：</b>${_escHtml(d.primary_kind)} (${_escHtml(d.ext)})</div>
+      <div><b>文件大小：</b>${d.size_mb} MB (${(d.size_bytes || 0).toLocaleString()} B)</div>
+      <div><b>拍摄/修改时间：</b>${_escHtml(d.capture_time)}${d.time_calibrated ? ' [目录校准]' : ''}</div>
+      <div><b>星级评分：</b>${d.rating > 0 ? '★'.repeat(d.rating) : '未评分'}</div>
+      <div><b>伴随 XMP：</b>${d.has_xmp ? '✅ 存在 .xmp' : '无'}</div>
+      <div style="margin-top:6px;"><b>标签：</b>${(d.tags || []).map(t => `<span class="pill" style="margin:2px;">${_escHtml(t)}</span>`).join('') || '无'}</div>`;
+  }
+  document.getElementById('fsStatModal').classList.add('show');
+  pushOverlayHistory('fs_stat');
+}
+
+function batchRenameSelected(){
+  if(selectedFolderPaths.size === 1 && selectedIds.size === 0){
+    openRenameFolderModal([...selectedFolderPaths][0]);
+  } else if(selectedIds.size === 1 && selectedFolderPaths.size === 0){
+    const id = [...selectedIds][0];
+    openRenameFileModal(lastItems.find(x => x.id === id));
+  }
+}
+
+/* ----- Unified Action Builder (100% Google Material Origami SVG Icons) ----- */
+function _buildEntryActions(type, idx){
+  if(type === 'folder'){
+    const sf = browseSubfolders[idx];
+    if(!sf) return null;
+    return {
+      title: sf.name,
+      sub: `${sf.count.toLocaleString()} 项 · ${sf.path}`,
+      iconId: 'ic-folder',
+      actions: [
+        {ico:'ic-folder', label:'打开文件夹', kbd:'Enter', fn:()=> navigateFolder(sf.path, true)},
+        {ico:'ic-select-all', label: selectedFolderPaths.has(sf.path) ? '取消选中' : '多选勾选', fn:()=> toggleFolderSelection(idx)},
+        {sep:true},
+        {ico:'ic-edit', label:'重命名', kbd:'F2', fn:()=> openRenameFolderModal(sf.path)},
+        {ico:'ic-cut', label:'剪切', kbd:'Ctrl+X', fn:()=> setClipboardEntries('cut', [], [sf.path])},
+        {ico:'ic-copy', label:'复制', kbd:'Ctrl+C', fn:()=> setClipboardEntries('copy', [], [sf.path])},
+        {ico:'ic-move', label:'移动到 / 复制到...', fn:()=> openFsMoveModal('move', [], [sf.path])},
+        {sep:true},
+        {ico:'ic-star', label:'收藏此目录', fn:()=> { const prev=browseFolderPath; browseFolderPath=sf.path; bookmarkBrowseFolder().finally(()=>{ browseFolderPath=prev; }); }},
+        {ico:'ic-info', label:'属性详情', fn:()=> openEntryStatModal('folder', null, sf.path)},
+        {sep:true},
+        {ico:'ic-trash', label:'删除文件夹', kbd:'Del', danger:true, fn:()=> openFsDeleteModal([], [sf.path], sf.name)},
+      ]
+    };
+  }
+  if(type === 'file'){
+    const it = lastItems[idx];
+    if(!it) return null;
+    return {
+      title: it.filename,
+      sub: `${it.size_mb} MB · ${it.capture_time}`,
+      thumb: it.thumb_url,
+      iconId: 'ic-note',
+      actions: [
+        {ico:'ic-open', label:'全屏预览', kbd:'Enter', fn:()=> openLightbox(idx)},
+        {ico:'ic-download', label:'下载 / 打开原文件', fn:()=> window.open(it.file_url, '_blank')},
+        {ico:'ic-select-all', label: selectedIds.has(it.id) ? '取消选中' : '多选勾选', fn:()=> toggleFileSelection(idx)},
+        {sep:true},
+        {ico:'ic-edit', label:'重命名（同步 .xmp）', kbd:'F2', fn:()=> openRenameFileModal(it)},
+        {ico:'ic-cut', label:'剪切', kbd:'Ctrl+X', fn:()=> setClipboardEntries('cut', [it.id], [])},
+        {ico:'ic-copy', label:'复制', kbd:'Ctrl+C', fn:()=> setClipboardEntries('copy', [it.id], [])},
+        {ico:'ic-move', label:'移动到 / 复制到...', fn:()=> openFsMoveModal('move', [it.id], [])},
+        {sep:true},
+        {ico:'ic-info', label:'属性详情', fn:()=> openEntryStatModal('file', it.id, '')},
+        {sep:true},
+        {ico:'ic-trash', label:'删除文件', kbd:'Del', danger:true, fn:()=> openFsDeleteModal([it.id], [], it.filename)},
+      ]
+    };
+  }
+  /* Current directory background actions */
+  const acts = [
+    {ico:'ic-folder-plus', label:'新建文件夹', kbd:'Ctrl+Shift+N', fn:()=> openCreateFolderModal()},
+    {ico:'ic-upload', label:'上传照片 / 文件', fn:()=> triggerFileUpload()},
+    {ico:'ic-note', label:'新建文本 / 笔记', fn:()=> openCreateFileModal()},
+  ];
+  if(fsClipboard){
+    acts.push({sep:true});
+    acts.push({ico:'ic-paste', label:`粘贴 (${fsClipboard.asset_ids.length + fsClipboard.folder_paths.length} 项)`, kbd:'Ctrl+V', fn:()=> pasteClipboardHere()});
+  }
+  acts.push({sep:true});
+  acts.push({ico:'ic-select-all', label:'全选当前目录', kbd:'Ctrl+A', fn:()=> selectAllInFolderView()});
+  acts.push({ico:'ic-info', label:'当前目录属性', fn:()=> openEntryStatModal('folder', null, browseFolderPath)});
+  acts.push({ico:'ic-refresh', label:'刷新当前目录', fn:()=> refreshCurrentFolder()});
+  return {
+    title: browseFolderPath ? (browseFolderPath.split('\\').pop() || browseFolderPath) : '当前目录',
+    sub: browseFolderPath || '根目录',
+    iconId: 'ic-folder',
+    actions: acts,
+  };
+}
+
+let _ctxMenuActions = [];
+function closeContextMenu(){
+  const m = document.getElementById('fsCtxMenu');
+  if(m) m.classList.remove('show');
+}
+function openDesktopContextMenu(x, y, spec, anchorX, anchorY){
+  closeMobileActionSheet();
+  const menu = document.getElementById('fsCtxMenu');
+  if(!menu || !spec) return;
+  const wasOpen = menu.classList.contains('show');
+  if(wasOpen) menu.classList.remove('show');
+  _ctxMenuActions = [];
+  menu.innerHTML = spec.actions.map(a => {
+    if(a.sep) return '<div class="fs-ctx-sep"></div>';
+    const ai = _ctxMenuActions.length;
+    _ctxMenuActions.push(a.fn);
+    const icoHtml = a.ico ? `<svg class="ico ico-sm"><use href="#${a.ico}"/></svg>` : '';
+    return `<button class="fs-ctx-item ${a.danger ? 'danger' : ''}" onclick="runCtxAction(${ai})">
+      <span style="display:inline-flex;align-items:center;gap:9px;">${icoHtml}${_escHtml(a.label)}</span>
+      ${a.kbd ? `<span class="fs-ctx-kbd">${_escHtml(a.kbd)}</span>` : ''}
+    </button>`;
+  }).join('');
+  const mw = menu.offsetWidth || 220, mh = menu.offsetHeight || 280;
+  const lx = Math.min(window.innerWidth - mw - 10, Math.max(8, x));
+  const ly = Math.min(window.innerHeight - mh - 10, Math.max(8, y));
+  const ax = typeof anchorX === 'number' ? anchorX : x;
+  const ay = typeof anchorY === 'number' ? anchorY : y;
+  const originX = Math.max(0, Math.min(mw, Math.round(ax - lx)));
+  const originY = Math.max(0, Math.min(mh, Math.round(ay - ly)));
+  menu.style.left = lx + 'px';
+  menu.style.top = ly + 'px';
+  menu.style.transformOrigin = `${originX}px ${originY}px`;
+  void menu.offsetWidth;
+  menu.classList.add('show');
+}
+function runCtxAction(ai){
+  const fn = _ctxMenuActions[ai];
+  closeContextMenu();
+  if(fn) fn();
+}
+
+let _sheetActions = [];
+function closeMobileActionSheet(){
+  const bd = document.getElementById('fsActionSheetBackdrop');
+  const sh = document.getElementById('fsActionSheet');
+  if(bd){
+    bd.classList.remove('dragging');
+    bd.style.opacity = '';
+    bd.classList.remove('show');
+  }
+  if(sh) sh.style.transform = '';
+}
+function openMobileActionSheet(spec){
+  closeContextMenu();
+  const bd = document.getElementById('fsActionSheetBackdrop');
+  const sh = document.getElementById('fsActionSheet');
+  if(!bd || !sh || !spec) return;
+  bd.classList.remove('dragging');
+  bd.style.opacity = '';
+  sh.style.transform = '';
+  _sheetActions = [];
+  const headThumb = spec.thumb
+    ? `<img src="${spec.thumb}" style="width:44px;height:44px;border-radius:10px;object-fit:cover;flex-shrink:0;" />`
+    : `<div style="width:44px;height:44px;border-radius:12px;background:var(--surface);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;flex-shrink:0;"><svg class="ico" style="width:24px;height:24px;"><use href="#${spec.iconId || 'ic-folder'}"/></svg></div>`;
+  const rowsHtml = spec.actions.filter(a => !a.sep).map(a => {
+    const ai = _sheetActions.length;
+    _sheetActions.push(a.fn);
+    const icoHtml = a.ico ? `<svg class="ico" style="width:20px;height:20px;"><use href="#${a.ico}"/></svg>` : '';
+    return `<button class="fs-sheet-row ${a.danger ? 'danger' : ''}" onclick="runSheetAction(${ai})">${icoHtml}<span>${_escHtml(a.label)}</span></button>`;
+  }).join('');
+  sh.innerHTML = `<div class="fs-sheet-handle"></div>
+    <div class="fs-sheet-head">${headThumb}
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:14.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${_escHtml(spec.title)}</div>
+        <div style="font-size:11.5px;color:var(--text-sub);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${_escHtml(spec.sub || '')}</div>
+      </div>
+    </div>
+    ${rowsHtml}`;
+  sh.scrollTop = 0;
+  void bd.offsetWidth;
+  bd.classList.add('show');
+  pushOverlayHistory('fs_sheet');
+}
+/* Vaul-Grade Bidirectional Touch Drag-to-Dismiss with Upward Rubber-Band Damping */
+(function initActionSheetGesture(){
+  const bd = document.getElementById('fsActionSheetBackdrop');
+  const sh = document.getElementById('fsActionSheet');
+  if(!bd || !sh) return;
+  let active = false, locked = false;
+  let startY = 0, lastY = 0, lastT = 0, curDy = 0, velocity = 0;
+
+  sh.addEventListener('touchstart', (e) => {
+    if(!bd.classList.contains('show') || e.touches.length !== 1) return;
+    if(sh.scrollTop > 2) return;
+    active = true; locked = false; curDy = 0; velocity = 0;
+    startY = lastY = e.touches[0].clientY;
+    lastT = performance.now();
+  }, {passive: true});
+
+  sh.addEventListener('touchmove', (e) => {
+    if(!active || e.touches.length !== 1) return;
+    const y = e.touches[0].clientY;
+    const dy = y - startY;
+    if(!locked){
+      if(Math.abs(dy) < 5) return;
+      if(dy < 0 && sh.scrollHeight > sh.clientHeight + 2){ active = false; return; }
+      locked = true;
+      bd.classList.add('dragging');
+    }
+    e.preventDefault();
+    const now = performance.now();
+    const dt = Math.max(8, now - lastT);
+    velocity = (y - lastY) / dt;
+    lastY = y; lastT = now;
+    curDy = dy;
+    if(dy >= 0){
+      sh.style.transform = `translate3d(0, ${dy.toFixed(1)}px, 0)`;
+      const h = Math.max(180, sh.offsetHeight || 320);
+      bd.style.opacity = String(Math.max(0.12, 1 - dy / (h * 0.95)).toFixed(3));
+    } else {
+      /* Logarithmic upward rubber-band resistance (Vaul/iOS feel) */
+      const damped = dy / (1 + Math.abs(dy) / 48);
+      sh.style.transform = `translate3d(0, ${damped.toFixed(1)}px, 0)`;
+      bd.style.opacity = '1';
+    }
+  }, {passive: false});
+
+  const finishDrag = () => {
+    if(!active) return;
+    active = false;
+    if(!locked) return;
+    locked = false;
+    const h = sh.offsetHeight || 320;
+    const shouldClose = curDy > Math.min(95, h * 0.30) || (curDy > 24 && velocity > 0.35);
+    bd.classList.remove('dragging');
+    if(shouldClose){
+      /* Release inline overrides after next frame so CSS drawer exit glides smoothly from current finger Y */
+      bd.style.opacity = '';
+      sh.style.transform = '';
+      bd.classList.remove('show');
+    } else {
+      bd.style.opacity = '';
+      sh.style.transform = '';
+    }
+  };
+  sh.addEventListener('touchend', finishDrag, {passive: true});
+  sh.addEventListener('touchcancel', finishDrag, {passive: true});
+})();
+function runSheetAction(ai){
+  const fn = _sheetActions[ai];
+  closeMobileActionSheet();
+  if(fn) fn();
+}
+
+function openEntryContextMenu(ev, type, idx){
+  if(browseMode !== 'folder') return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  const spec = _buildEntryActions(type, idx);
+  if(_isMobileViewport()) openMobileActionSheet(spec);
+  else openDesktopContextMenu(ev.clientX, ev.clientY, spec);
+}
+function openEntryActionUI(ev, type, idx){
+  const spec = _buildEntryActions(type, idx);
+  if(_isMobileViewport()){
+    openMobileActionSheet(spec);
+  } else {
+    const rect = ev.currentTarget ? ev.currentTarget.getBoundingClientRect() : {left: ev.clientX, right: ev.clientX, bottom: ev.clientY};
+    openDesktopContextMenu(rect.right - 220, rect.bottom + 6, spec, rect.right, rect.bottom);
+  }
+}
+function openCurrentDirActions(ev){
+  const spec = _buildEntryActions('bg', -1);
+  if(_isMobileViewport()) openMobileActionSheet(spec);
+  else openDesktopContextMenu(ev.clientX - 180, ev.clientY + 12, spec, ev.clientX, ev.clientY);
+}
+function openMobileCreateSheet(){
+  openMobileActionSheet(_buildEntryActions('bg', -1));
+}
+
+/* ----- Mobile Long-Press (450ms + Haptic Feedback) ----- */
+let _lpTimer = null;
+let _lpStartX = 0, _lpStartY = 0;
+let _longPressFired = false;
+function startLongPress(ev, type, idx){
+  if(browseMode !== 'folder' || !ev.touches || ev.touches.length !== 1) return;
+  _lpStartX = ev.touches[0].clientX;
+  _lpStartY = ev.touches[0].clientY;
+  _longPressFired = false;
+  clearTimeout(_lpTimer);
+  _lpTimer = setTimeout(()=>{
+    _longPressFired = true;
+    try { if(navigator.vibrate) navigator.vibrate(15); } catch(e){}
+    openMobileActionSheet(_buildEntryActions(type, idx));
+  }, 450);
+}
+function cancelLongPress(ev){
+  if(ev && ev.touches && ev.touches.length === 1){
+    if(Math.hypot(ev.touches[0].clientX - _lpStartX, ev.touches[0].clientY - _lpStartY) < 12) return;
+  }
+  clearTimeout(_lpTimer);
+}
+
+/* ----- Desktop Internal Drag-to-Move & External OS Drag-to-Upload ----- */
+let _dragPayload = null;
+function onEntryDragStart(ev, type, idOrPath){
+  if(browseMode !== 'folder' || !browseCanWrite) return;
+  if(type === 'file'){
+    const ids = selectedIds.has(idOrPath) ? [...selectedIds] : [idOrPath];
+    const fps = selectedIds.has(idOrPath) ? [...selectedFolderPaths] : [];
+    _dragPayload = {asset_ids: ids, folder_paths: fps};
+  } else {
+    const fps = selectedFolderPaths.has(idOrPath) ? [...selectedFolderPaths] : [idOrPath];
+    const ids = selectedFolderPaths.has(idOrPath) ? [...selectedIds] : [];
+    _dragPayload = {asset_ids: ids, folder_paths: fps};
+  }
+  ev.dataTransfer.effectAllowed = 'move';
+  try { ev.dataTransfer.setData('text/plain', JSON.stringify(_dragPayload)); } catch(e){}
+}
+function onFolderDragOver(ev, el){
+  if(!_dragPayload && !(ev.dataTransfer && ev.dataTransfer.types && ev.dataTransfer.types.includes('Files'))) return;
+  ev.preventDefault();
+  ev.dataTransfer.dropEffect = _dragPayload ? 'move' : 'copy';
+  el.classList.add('drop-target-active');
+}
+function onFolderDragLeave(el){
+  el.classList.remove('drop-target-active');
+}
+async function onFolderDrop(ev, el, destPath){
+  ev.preventDefault();
+  ev.stopPropagation();
+  el.classList.remove('drop-target-active');
+  document.getElementById('fsDropOverlay').classList.remove('show');
+  if(ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files.length > 0 && !_dragPayload){
+    uploadFilesToDir(ev.dataTransfer.files, destPath);
+    return;
+  }
+  const payload = _dragPayload;
+  _dragPayload = null;
+  if(!payload || !destPath) return;
+  const res = await fetch('/api/fs/transfer', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({
+      mode: 'move', dest_dir: destPath,
+      asset_ids: payload.asset_ids, folder_paths: payload.folder_paths,
+      conflict: 'rename', space: currentSpace
+    })
+  });
+  const data = await res.json();
+  if(!res.ok){ showGlobalToast('拖拽移动失败：' + (data.detail || res.status)); return; }
+  if(selectMode) toggleSelectMode(false);
+  clearBrowseClientCache();
+  await Promise.all([loadFolderBrowse(false, true), loadBookmarks()]);
+  const cnt = (data.processed_files || 0) + (data.processed_folders || 0);
+  showGlobalToast(`已移动 ${cnt} 项至「${destPath.split('\\').pop() || destPath}」`);
+}
+
+/* Global OS File Drop Zone + Canvas Right-Click + PC Keyboard Shortcuts */
+(function initFolderDesktopInteractions(){
+  let dragDepth = 0;
+  document.addEventListener('click', () => closeContextMenu());
+  document.addEventListener('dragend', () => { _dragPayload = null; });
+
+  const mainStage = document.getElementById('mainStage');
+  if(mainStage){
+    mainStage.addEventListener('contextmenu', e => {
+      if(browseMode !== 'folder' || !browseCanWrite) return;
+      if(e.target.closest('.card, .folder-card, tr, .btn, .crumb-item, input, select')) return;
+      e.preventDefault();
+      openDesktopContextMenu(e.clientX, e.clientY, _buildEntryActions('bg', -1));
+    });
+  }
+
+  window.addEventListener('dragenter', e => {
+    if(browseMode !== 'folder' || !browseCanWrite || _dragPayload) return;
+    if(e.dataTransfer && e.dataTransfer.types && e.dataTransfer.types.includes('Files')){
+      dragDepth++;
+      document.getElementById('fsDropTargetLabel').textContent = browseFolderPath;
+      document.getElementById('fsDropOverlay').classList.add('show');
+    }
+  });
+  window.addEventListener('dragover', e => {
+    if(browseMode !== 'folder' || !browseCanWrite || _dragPayload) return;
+    if(e.dataTransfer && e.dataTransfer.types && e.dataTransfer.types.includes('Files')){
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  });
+  window.addEventListener('dragleave', () => {
+    if(dragDepth > 0){
+      dragDepth--;
+      if(dragDepth === 0) document.getElementById('fsDropOverlay').classList.remove('show');
+    }
+  });
+  window.addEventListener('drop', e => {
+    dragDepth = 0;
+    document.getElementById('fsDropOverlay').classList.remove('show');
+    if(browseMode !== 'folder' || !browseCanWrite || _dragPayload) return;
+    if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0){
+      e.preventDefault();
+      uploadFilesToDir(e.dataTransfer.files, browseFolderPath);
+    }
+  });
+
+  document.addEventListener('keydown', e => {
+    if(browseMode !== 'folder' || lbIdx >= 0) return;
+    if(document.querySelector('.modal.show, .cmp-root.show')) return;
+    const tag = document.activeElement ? document.activeElement.tagName : '';
+    if(tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const mod = e.ctrlKey || e.metaKey;
+
+    if(e.key === 'Escape'){
+      closeContextMenu(); closeMobileActionSheet();
+      if(selectMode) toggleSelectMode(false);
+    } else if(e.key === 'F2'){
+      if(selectedIds.size + selectedFolderPaths.size === 1){
+        e.preventDefault(); batchRenameSelected();
+      }
+    } else if(e.key === 'Delete'){
+      if(selectedIds.size + selectedFolderPaths.size > 0){
+        e.preventDefault(); openDeleteModalFromSelection();
+      }
+    } else if(mod && e.key.toLowerCase() === 'a'){
+      e.preventDefault(); selectAllInFolderView();
+    } else if(mod && e.key.toLowerCase() === 'c'){
+      if(selectedIds.size + selectedFolderPaths.size > 0){
+        e.preventDefault(); setClipboardFromSelection('copy');
+      }
+    } else if(mod && e.key.toLowerCase() === 'x'){
+      if(selectedIds.size + selectedFolderPaths.size > 0){
+        e.preventDefault(); setClipboardFromSelection('cut');
+      }
+    } else if(mod && e.key.toLowerCase() === 'v'){
+      if(fsClipboard && browseCanWrite){
+        e.preventDefault(); pasteClipboardHere();
+      }
+    } else if(mod && e.shiftKey && e.key.toLowerCase() === 'n'){
+      if(browseCanWrite){ e.preventDefault(); openCreateFolderModal(); }
+    } else if((e.key === 'Backspace' || (e.altKey && e.key === 'ArrowUp')) && browseBreadcrumbs.length > 1){
+      e.preventDefault(); navigateFolder(browseParentDir, true);
+    }
+  });
+})();
+
+function selectAllInFolderView(){
+  if(!selectMode) toggleSelectMode(true);
+  browseSubfolders.forEach((sf, i) => { selectedFolderPaths.add(sf.path); patchFolderSelectionInDom(i, true); });
+  lastItems.forEach((it, i) => { selectedIds.add(it.id); patchFileSelectionInDom(i, true); });
+  updateSelCount();
+}
+
 /* ================= MOBILE GESTURE BACK INTERCEPTION (HISTORY ROUTER) ================= */
 let _ignoreNextPop = false;
 function pushOverlayHistory(name){
@@ -5289,6 +7971,11 @@ function pushOverlayHistory(name){
 }
 window.addEventListener('popstate', () => {
   if(_ignoreNextPop){ _ignoreNextPop = false; return; }
+  if(document.getElementById('fsActionSheetBackdrop').classList.contains('show')){ closeMobileActionSheet(); return; }
+  if(document.getElementById('fsPromptModal').classList.contains('show')){ closeFsPromptModal(); return; }
+  if(document.getElementById('fsMoveModal').classList.contains('show')){ closeFsMoveModal(); return; }
+  if(document.getElementById('fsDeleteModal').classList.contains('show')){ closeFsDeleteModal(); return; }
+  if(document.getElementById('fsStatModal').classList.contains('show')){ document.getElementById('fsStatModal').classList.remove('show'); return; }
   if(document.getElementById('ssModal').classList.contains('show')){ closeSsModal(); return; }
   if(document.getElementById('compareView').classList.contains('show')){ closeCompareView(true); return; }
   if(lbIdx >= 0){
@@ -5346,5 +8033,5 @@ if __name__ == "__main__":
         if sys.stderr is None:
             sys.stderr = log_stream
     lan_ip = get_lan_ip()
-    print(f"Hikawa MediaHub v1.0.0 listening on http://{lan_ip}:{SERVER_PORT} (local: http://127.0.0.1:{SERVER_PORT})")
+    print(f"Hikawa MediaHub v1.1.0 listening on http://{lan_ip}:{SERVER_PORT} (local: http://127.0.0.1:{SERVER_PORT})")
     uvicorn.run(app, host=APP_CFG.get("host", "0.0.0.0"), port=SERVER_PORT, log_level="warning", use_colors=False)

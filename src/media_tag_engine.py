@@ -36,7 +36,7 @@ except ImportError:
         fitz = None  # type: ignore
 
 
-from config_manager import APP_DATA_DIR as APP_DIR, CACHE_DIR, load_config
+from config_manager import APP_DATA_DIR as APP_DIR, CACHE_DIR, CONFIG_PATH, load_config
 THUMB_DIR = CACHE_DIR / "thumbs"
 DB_PATH = CACHE_DIR / "mediahub.db"
 
@@ -58,7 +58,25 @@ ALL_SUPPORTED_EXTS = (
 
 # Ignored system or sidecar files
 IGNORED_EXTS = {".xmp", ".ini", ".db", ".tmp", ".lnk", ".ds_store", ".xml", ".thm", ".bim"}
-IGNORED_DIR_NAMES = {".git", "$recycle.bin", "system volume information", "@eadir", ".preview"}
+IGNORED_DIR_NAMES = {".git", "$recycle.bin", "system volume information", "@eadir", ".preview", ".mediahub_trash"}
+
+_DEV_FOLDER_CACHE: Tuple[float, Dict[str, str]] = (-1.0, {})
+
+
+def _get_known_device_folders() -> Dict[str, str]:
+    """Cached accessor for known_device_folders to avoid 270k disk reads during scans."""
+    global _DEV_FOLDER_CACHE
+    try:
+        mt = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else 0.0
+    except OSError:
+        mt = 0.0
+    if _DEV_FOLDER_CACHE[0] == mt:
+        return _DEV_FOLDER_CACHE[1]
+    data = load_config().get("known_device_folders", {})
+    if not isinstance(data, dict):
+        data = {}
+    _DEV_FOLDER_CACHE = (mt, data)
+    return data
 
 # Known city / region dictionary for automatic Location extraction from folder names
 LOCATION_DICT: Dict[str, str] = {
@@ -493,7 +511,7 @@ def classify_file(path: Path, meta: Dict[str, Any]) -> Tuple[Set[str], str]:
         is_camera = True
 
     if not is_camera:
-        cfg_dev = load_config().get("known_device_folders", {})
+        cfg_dev = _get_known_device_folders()
         for key_sub, dev_tag in cfg_dev.items():
             if key_sub and key_sub.lower() in full_lower:
                 tags.add(dev_tag)
@@ -931,6 +949,80 @@ def process_single_file(
     }
 
 
+def index_single_file(
+    conn: sqlite3.Connection,
+    fpath: Path,
+    write_xmp: bool = True,
+    make_thumbs: bool = True,
+) -> Optional[Dict[str, Any]]:
+    """Index or re-index a single file on disk into SQLite and return its asset record."""
+    anchor = parse_folder_date_anchor(fpath)
+    res = process_single_file(fpath, anchor, 0, write_xmp=write_xmp, make_thumbs=make_thumbs)
+    if not res:
+        return None
+    upsert_asset(
+        conn,
+        res["fpath"],
+        res["primary_kind"],
+        res["size_bytes"],
+        res["mtime"],
+        res["final_dt"],
+        res["needs_calibration"],
+        res["merged_tags"],
+        res["thumb_name"],
+    )
+    row = conn.execute("SELECT id FROM assets WHERE path = ?", (str(fpath),)).fetchone()
+    res["id"] = int(row[0]) if row else 0
+    return res
+
+
+def _fast_scandir_walk(
+    root: Path,
+    max_files: int = 0,
+) -> Dict[Path, List[Tuple[Path, Optional[os.stat_result]]]]:
+    """Fast os.scandir() traversal reusing DirEntry.stat() to halve SMB stat roundtrips."""
+    dir_groups: Dict[Path, List[Tuple[Path, Optional[os.stat_result]]]] = {}
+    stack: List[Path] = [root]
+    count = 0
+    while stack:
+        cur = stack.pop()
+        subdirs: List[Path] = []
+        files_here: List[Tuple[Path, Optional[os.stat_result]]] = []
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if name.lower() not in IGNORED_DIR_NAMES:
+                                subdirs.append(Path(entry.path))
+                        elif entry.is_file(follow_symlinks=False):
+                            dot = name.rfind(".")
+                            ext = name[dot:].lower() if dot >= 0 else ""
+                            if ext in IGNORED_EXTS or ext not in ALL_SUPPORTED_EXTS:
+                                continue
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                st = None
+                            files_here.append((Path(entry.path), st))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+
+        if files_here:
+            files_here.sort(key=lambda pair: natural_sort_key(pair[0].name))
+            dir_groups[cur] = files_here
+            count += len(files_here)
+            if max_files and count >= max_files:
+                break
+        if subdirs:
+            subdirs.sort(key=lambda p: natural_sort_key(p.name), reverse=True)
+            stack.extend(subdirs)
+    return dir_groups
+
+
 def scan_directory(
     root: Path,
     write_xmp: bool = True,
@@ -940,6 +1032,9 @@ def scan_directory(
     force: bool = False,
 ) -> Dict[str, Any]:
     conn = init_db()
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA cache_size=-131072")
+    conn.execute("PRAGMA temp_store=MEMORY")
     stats = {
         "root": str(root),
         "scanned": 0,
@@ -957,40 +1052,24 @@ def scan_directory(
         for row in conn.execute("SELECT path, size_bytes, mtime, thumb_name FROM assets"):
             existing_map[row[0]] = (row[1], row[2], row[3])
 
-    dir_groups: Dict[Path, List[Path]] = {}
-    count = 0
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d.lower() not in IGNORED_DIR_NAMES]
-        dp = Path(dirpath)
-        files_here: List[Path] = []
-        for fn in filenames:
-            ext = Path(fn).suffix.lower()
-            if ext in IGNORED_EXTS or ext not in ALL_SUPPORTED_EXTS:
-                continue
-            files_here.append(dp / fn)
-        if files_here:
-            files_here.sort(key=lambda p: natural_sort_key(p.name))
-            dir_groups[dp] = files_here
-            count += len(files_here)
-            if max_files and count >= max_files:
-                break
+    dir_groups = _fast_scandir_walk(root, max_files=max_files)
 
     total_discovered = sum(len(v) for v in dir_groups.values())
     print(f"[MediaTagEngine] Discovered {total_discovered} files in {len(dir_groups)} dirs under {root}", flush=True)
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        for dp, files in dir_groups.items():
-            anchor = parse_folder_date_anchor(files[0])
+        for dp, file_entries in dir_groups.items():
+            anchor = parse_folder_date_anchor(file_entries[0][0])
             pending_tasks = []
             offset_sec = 0
 
-            for fpath in files:
+            for fpath, st_cached in file_entries:
                 if max_files and (stats["scanned"] + stats["skipped_existing"] + len(pending_tasks)) >= max_files:
                     break
                 fstr = str(fpath)
                 if not force and fstr in existing_map:
                     try:
-                        st = fpath.stat()
+                        st = st_cached if st_cached is not None else fpath.stat()
                         esize, emtime, ethumb = existing_map[fstr]
                         if esize == st.st_size and abs(emtime - st.st_mtime) < 2.0 and (not make_thumbs or (ethumb and (THUMB_DIR / ethumb).exists())):
                             stats["skipped_existing"] += 1

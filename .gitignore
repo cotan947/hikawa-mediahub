@@ -13,5 +13,6 @@ cache/
 data/
 thumbs/
 previews/
+.mediahub_trash/
 .DS_Store
 Thumbs.db

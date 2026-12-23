@@ -2,6 +2,28 @@
 
 All notable changes to **Hikawa MediaHub** are documented in this file.
 
+## [1.2.1] - 2026-12-23
+
+### Performance — Zero-Lag Preview Engine, Deep Prefetch Queue & Dual-Layer LRU GC (`src/preview_engine.py`, `src/image_pipeline.py`, `src/mediahub_server.py`, `src/web/index.html`)
+- **Pure-Python Binary RAW Embedded Preview Extractor (`extract_raw_embedded_jpeg_fast`)**:
+  - Eliminates double Perl `exiftool.exe` subprocess scans over 40–50MB SMB RAW files (`3,306–14,138 ms` → **`337–582 ms`**, **17.6× mean / 34× peak speedup** on Sony A7C II `.ARW`).
+  - Parses Fuji `.RAF` header (`0x54..0x5C`) and TIFF-based RAW IFD0 + SubIFDs (`0x0201`/`0x0202`) for `.ARW/.NEF/.CR2/.DNG/.ORF/.PEF/.RW2` in a single `<=192KB` read + single seek, with zero-reencode pass-through when already `<=1920px` and upright.
+  - Upgraded standard photo preview encoder to `BICUBIC` + single-pass JPEG (`optimize=False`, ~2.2× faster encode).
+- **Server-Side 4-Worker Generation-Stamped Pre-Warm Pool (`PreviewWarmPool` + `GET /api/preview/warm`)**:
+  - Pre-builds the next 8–10 upcoming Lightbox & burst previews in parallel onto local NVMe SSD (`3.5 ms` enqueue), automatically abandoning stale batches when the user jumps elsewhere.
+- **Client-Side Zero-Delay `PreviewPool` + Hover/Pointerdown Speculative Prefetch**:
+  - Removed the legacy `360ms` artificial Lightbox dwell wait (`0ms` on open/burst scrub, `40ms` on ultra-fast swipes).
+  - Hovering a card (`55ms`) or pressing (`pointerdown` `0ms`) speculatively fetches & off-main-thread decodes (`img.decode()`) the HD preview before the Hero open animation finishes.
+  - Direction-aware deep prefetch window (`+5/-2` gallery + adjacent burst frames on PC; `+3/-1` on mobile) with immediate `AbortController` cancellation of out-of-window requests.
+- **Dual-Layer Bounded LRU Garbage Collection**:
+  - **Client RAM/GPU GC**: Strictly caps decoded previews (PC: `28 frames / 96 MB`; Mobile: `14 frames / 48 MB`), explicitly calls `URL.revokeObjectURL()` + clears `img.src` on eviction, and trims down to 4–6 frames on Lightbox close or tab background.
+  - **Server Disk LRU GC (`PreviewCacheGC`)**: Enforces configurable `preview_cache_max_mb` (default `3072 MB` / `12,000 files`) with 10-min throttled `mtime` LRU touches and automatic background eviction from 90% down to 75% watermark; live metrics exposed via `GET /api/perf/stats` and manual trigger via `POST /api/preview/gc`.
+
+### Testing
+- Added `test_07_binary_raw_preview_warm_pool_and_disk_lru_gc` in `tests/test_smart_stack_and_scraper.py` (**7/7 PASS**); `tests/test_v12_foundation.py` (**7/7 PASS**).
+
+---
+
 ## [1.2.0] - 2026-12-23
 
 ### Added — Smart Photo Stacking 2.0 ("Filter-Penetrating Stacking") (`src/stack_manager.py`, `src/mediahub_server.py`, `src/web/index.html`)

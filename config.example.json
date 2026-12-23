@@ -16,6 +16,8 @@
   "ui_stack_pairs_default": true,
   "extra_volumes": [],
   "libraries": [],
+  "preview_cache_max_mb": 3072,
+  "preview_cache_max_files": 12000,
   "smart_scraper": {
     "mode": "auto",
     "hot_interval_sec": 20,

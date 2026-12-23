@@ -135,9 +135,9 @@ def render_fast_preview_jpeg(
                 im = im.convert("RGB")
             elif im.mode == "L":
                 im = im.convert("RGB")
-            im.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+            im.thumbnail((max_edge, max_edge), Image.Resampling.BICUBIC)
             dhash = compute_dhash64_from_image(im)
-            im.save(tmp_path, format="JPEG", quality=quality, optimize=True)
+            im.save(tmp_path, format="JPEG", quality=quality, optimize=False)
         os.replace(tmp_path, dest_path)
         return True, dhash
     except Exception:

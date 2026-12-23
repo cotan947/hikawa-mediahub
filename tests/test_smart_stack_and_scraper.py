@@ -506,6 +506,94 @@ class TestSmartStackAndScraper(unittest.TestCase):
         g3 = self.client.get("/api/cull/checkpoint", params={"space": "shoot", "dir": str(cp_dir)}).json()
         self.assertFalse(g3["found"])
 
+    def test_07_binary_raw_preview_warm_pool_and_disk_lru_gc(self) -> None:
+        """Pure-Python binary RAW extractor (RAF & TIFF/ARW), /api/preview/warm, and PreviewCacheGC LRU eviction."""
+        import io
+        import struct
+        from preview_engine import PreviewCacheGC, build_raw_preview_fast, extract_raw_embedded_jpeg_fast
+
+        raw_dir = self.shoot_root / "2026" / "202612" / "RawFastTest"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        # Build a valid >=32KB JPEG payload to embed inside synthetic Fuji .RAF & Sony .ARW files
+        im = Image.new("RGB", (1200, 800), (65, 195, 185))
+        px = im.load()
+        for y in range(0, 800, 2):
+            for x in range(0, 1200, 2):
+                px[x, y] = ((x * 7) % 255, (y * 5) % 255, ((x ^ y) * 3) % 255)
+        jbuf = io.BytesIO()
+        im.save(jbuf, format="JPEG", quality=92)
+        jpg_bytes = jbuf.getvalue()
+        self.assertGreater(len(jpg_bytes), 30000)
+
+        # 1) Synthetic Fuji .RAF: magic + offset/len at 0x54
+        raf_path = raw_dir / "DSCF8888.RAF"
+        raf_off = 256
+        raf_hdr = bytearray(raf_off)
+        raf_hdr[0:16] = b"FUJIFILMCCD-RAW "
+        struct.pack_into(">II", raf_hdr, 0x54, raf_off, len(jpg_bytes))
+        raf_path.write_bytes(bytes(raf_hdr) + jpg_bytes + b"\x00" * 1024)
+
+        ext_raf, ori_raf = extract_raw_embedded_jpeg_fast(raf_path)
+        self.assertEqual(ext_raf, jpg_bytes)
+        self.assertEqual(ori_raf, 1)
+
+        # 2) Synthetic Sony .ARW (TIFF little-endian with IFD0 0x0201 & 0x0202)
+        arw_path = raw_dir / "DSC08888.ARW"
+        arw_off = 512
+        tiff_hdr = bytearray(arw_off)
+        tiff_hdr[0:2] = b"II"
+        struct.pack_into("<HI", tiff_hdr, 2, 42, 8)
+        # IFD0 at offset 8: 2 entries (0x0201 offset, 0x0202 length) + 4-byte next_ifd=0
+        struct.pack_into("<H", tiff_hdr, 8, 2)
+        struct.pack_into("<HHII", tiff_hdr, 10, 0x0201, 4, 1, arw_off)
+        struct.pack_into("<HHII", tiff_hdr, 22, 0x0202, 4, 1, len(jpg_bytes))
+        struct.pack_into("<I", tiff_hdr, 34, 0)
+        arw_path.write_bytes(bytes(tiff_hdr) + jpg_bytes + b"\x00" * 2048)
+
+        ext_arw, _ = extract_raw_embedded_jpeg_fast(arw_path)
+        self.assertEqual(ext_arw, jpg_bytes)
+
+        # Verify build_raw_preview_fast works with exiftool_bin=None (zero subprocess!)
+        out_jpg = raw_dir / "arw_out.jpg"
+        ok, dh = build_raw_preview_fast(arw_path, out_jpg, exiftool_bin=None)
+        self.assertTrue(ok)
+        self.assertTrue(out_jpg.exists())
+        self.assertEqual(out_jpg.read_bytes(), jpg_bytes)  # Zero-reencode pass-through!
+
+        # 3) Test /api/preview/warm batch endpoint on real indexed photos
+        conn = self.srv.get_conn()
+        id_arw = int(self.srv.fs_mod._index_any_file_to_db(conn, arw_path)["id"])
+        id_raf = int(self.srv.fs_mod._index_any_file_to_db(conn, raf_path)["id"])
+        conn.commit()
+        r_warm = self.client.get("/api/preview/warm", params={"ids": f"{id_arw},{id_raf}"})
+        self.assertEqual(r_warm.status_code, 200)
+        self.assertGreaterEqual(r_warm.json()["queued"] + r_warm.json()["already_cached"], 2)
+        # Wait briefly for background warm pool to finish
+        for _ in range(30):
+            if self.srv.PREVIEW_WARMER.preview_dest_for_path(str(arw_path)).exists():
+                break
+            time.sleep(0.05)
+        self.assertTrue(self.srv.PREVIEW_WARMER.preview_dest_for_path(str(arw_path)).exists())
+        self.assertTrue(self.srv.PREVIEW_WARMER.preview_dest_for_path(str(raf_path)).exists())
+
+        # 4) Test PreviewCacheGC bounded LRU eviction
+        gc_dir = raw_dir / "gc_sim"
+        gc_dir.mkdir(parents=True, exist_ok=True)
+        now = time.time()
+        for i in range(10):
+            fp = gc_dir / f"p_{i:02d}.jpg"
+            fp.write_bytes(b"X" * 4096)
+            os.utime(fp, (now - (10 - i) * 60, now - (10 - i) * 60))
+        gc = PreviewCacheGC(gc_dir, max_mb=128, max_files=6)
+        gc.max_files = 6  # trigger >90% (5 files) -> evict down to 75% (4 files)
+        st = gc.run_gc_now()
+        self.assertEqual(st["evicted_files"], 6)
+        self.assertEqual(st["current_files"], 4)
+        # Oldest p_00..p_05 evicted, newest hot p_06..p_09 preserved!
+        self.assertFalse((gc_dir / "p_00.jpg").exists())
+        self.assertTrue((gc_dir / "p_09.jpg").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

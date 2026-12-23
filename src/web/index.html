@@ -5475,17 +5475,283 @@ let lbHdTimer = null;
 let lbHdToken = 0;
 let lbWarmImg = null;
 let lbVideoActive = false;
-/* Bounded LRU set of already-loaded HD/original URLs so revisiting a photo skips thumbnail->HD reload */
-const lbLoadedHdUrls = new Set();
-function _markHdLoaded(url){
-  if(!url) return;
-  if(lbLoadedHdUrls.has(url)) lbLoadedHdUrls.delete(url);
-  lbLoadedHdUrls.add(url);
-  if(lbLoadedHdUrls.size > 120){
-    const oldest = lbLoadedHdUrls.values().next().value;
-    lbLoadedHdUrls.delete(oldest);
+let lbSwipeDir = 1; /* +1 forward, -1 backward for direction-aware deep prefetch */
+
+/* ================= ZERO-LAG PREVIEW POOL (DEEP PREFETCH + ABORT + EXPLICIT GPU/RAM LRU GC) ================= */
+const PreviewPool = (() => {
+  const isMob = () => window.innerWidth < 960;
+  const maxEntries = () => isMob() ? 14 : 28;
+  const maxDecodedBytes = () => (isMob() ? 48 : 96) * 1024 * 1024;
+  const maxConc = () => isMob() ? 2 : 3;
+
+  const cache = new Map();     /* url -> { blobUrl, decodedBytes, img } (insertion order = LRU) */
+  const inflight = new Map();  /* url -> { ctrl, promise, priority } */
+  const queue = [];            /* [{ url, priority }] */
+  let totalDecodedBytes = 0;
+  let activeCount = 0;
+  let lastWarmSig = '';
+
+  function _freeEntry(url, entry){
+    if(!entry) return;
+    totalDecodedBytes = Math.max(0, totalDecodedBytes - (entry.decodedBytes || 0));
+    try { if(entry.img) entry.img.src = ''; } catch(_){}
+    try { if(entry.blobUrl) URL.revokeObjectURL(entry.blobUrl); } catch(_){}
+    cache.delete(url);
   }
-}
+
+  function evict(protectedSet, targetMaxCount=null){
+    const capCount = targetMaxCount !== null ? targetMaxCount : maxEntries();
+    const capBytes = targetMaxCount !== null ? Math.min(maxDecodedBytes(), capCount * 8 * 1024 * 1024) : maxDecodedBytes();
+    if(cache.size <= capCount && totalDecodedBytes <= capBytes) return;
+    for(const [u, entry] of Array.from(cache.entries())){
+      if(cache.size <= capCount && totalDecodedBytes <= capBytes) break;
+      if(protectedSet && protectedSet.has(u)) continue;
+      _freeEntry(u, entry);
+    }
+  }
+
+  function getReadySrc(url){
+    if(!url) return null;
+    const entry = cache.get(url);
+    if(!entry) return null;
+    /* Touch LRU */
+    cache.delete(url);
+    cache.set(url, entry);
+    return entry.blobUrl;
+  }
+
+  function has(url){ return !!(url && cache.has(url)); }
+
+  function _pump(){
+    while(activeCount < maxConc() && queue.length > 0){
+      queue.sort((a, b) => a.priority - b.priority);
+      const job = queue.shift();
+      if(!job || !job.url || cache.has(job.url) || inflight.has(job.url)) continue;
+      _startFetch(job.url, job.priority);
+    }
+  }
+
+  function _startFetch(url, priority){
+    const ctrl = new AbortController();
+    activeCount++;
+    const p = (async () => {
+      try {
+        const res = await fetch(url, { signal: ctrl.signal });
+        if(!res.ok) return null;
+        const blob = await res.blob();
+        if(ctrl.signal.aborted) return null;
+        const blobUrl = URL.createObjectURL(blob);
+        const img = new Image();
+        img.decoding = 'async';
+        img.src = blobUrl;
+        try {
+          if(img.decode) await img.decode();
+        } catch(_){
+          await new Promise(resolve => { img.onload = resolve; img.onerror = resolve; });
+        }
+        if(ctrl.signal.aborted){
+          try { img.src = ''; URL.revokeObjectURL(blobUrl); } catch(_){}
+          return null;
+        }
+        const estBytes = Math.max(256 * 1024, (img.naturalWidth || 1600) * (img.naturalHeight || 1067) * 4);
+        if(cache.has(url)) _freeEntry(url, cache.get(url));
+        cache.set(url, { blobUrl, decodedBytes: estBytes, img });
+        totalDecodedBytes += estBytes;
+        evict(_buildActiveProtectSet());
+        return blobUrl;
+      } catch(_){
+        return null;
+      } finally {
+        inflight.delete(url);
+        activeCount = Math.max(0, activeCount - 1);
+        _pump();
+      }
+    })();
+    inflight.set(url, { ctrl, promise: p, priority });
+    return p;
+  }
+
+  function loadNow(url){
+    if(!url) return Promise.resolve(null);
+    const ready = getReadySrc(url);
+    if(ready) return Promise.resolve(ready);
+    const ex = inflight.get(url);
+    if(ex) return ex.promise;
+    /* Remove from background queue if waiting, launch immediately bypassing concurrency cap for foreground */
+    const qi = queue.findIndex(x => x.url === url);
+    if(qi >= 0) queue.splice(qi, 1);
+    return _startFetch(url, 0);
+  }
+
+  function enqueue(url, priority=10){
+    if(!url || cache.has(url) || inflight.has(url)) return;
+    const ex = queue.find(x => x.url === url);
+    if(ex){
+      if(priority < ex.priority) ex.priority = priority;
+      return;
+    }
+    queue.push({ url, priority });
+    _pump();
+  }
+
+  function cancelOutside(keepSet){
+    for(let i = queue.length - 1; i >= 0; i--){
+      if(!keepSet.has(queue[i].url)) queue.splice(i, 1);
+    }
+    for(const [u, info] of Array.from(inflight.entries())){
+      if(info.priority > 0 && !keepSet.has(u)){
+        try { info.ctrl.abort(); } catch(_){}
+        inflight.delete(u);
+      }
+    }
+  }
+
+  function _buildActiveProtectSet(){
+    const s = new Set();
+    if(lbIdx >= 0 && lastItems[lbIdx]){
+      const curUrl = _getLbTargetUrl(lastItems[lbIdx]);
+      if(curUrl) s.add(curUrl);
+      for(let d = -2; d <= 4; d++){
+        const it = lastItems[lbIdx + d];
+        if(it && it.primary_kind === 'photo'){
+          s.add(it.preview_url);
+          if(lbOriginalMode) s.add(`/original-view/${it.id}`);
+        }
+      }
+      if(_lbActiveBurst && Array.isArray(_lbActiveBurst.items)){
+        _lbActiveBurst.items.slice(0, 8).forEach(m => { if(m.preview_url) s.add(m.preview_url); });
+      }
+    }
+    return s;
+  }
+
+  function warmServerBatch(assetIds){
+    const uniq = [];
+    const seen = new Set();
+    for(const id of assetIds){
+      const n = Number(id);
+      if(n > 0 && !seen.has(n)){ seen.add(n); uniq.push(n); }
+      if(uniq.length >= 10) break;
+    }
+    if(!uniq.length) return;
+    const sig = uniq.join(',');
+    if(sig === lastWarmSig) return;
+    lastWarmSig = sig;
+    fetch('/api/preview/warm?ids=' + encodeURIComponent(sig), { priority: 'low' }).catch(()=>{});
+  }
+
+  function scheduleDeepWindow(idx, dir=1){
+    if(lbOriginalMode) return;
+    const ahead = isMob() ? 3 : 5;
+    const behind = isMob() ? 1 : 2;
+    const keepUrls = new Set();
+    const warmIds = [];
+    const jobs = [];
+
+    const cur = lastItems[idx];
+    if(cur && cur.primary_kind === 'photo'){
+      keepUrls.add(_getLbTargetUrl(cur));
+      if(cur.preview_url) keepUrls.add(cur.preview_url);
+      warmIds.push(cur.id);
+    }
+
+    /* 1. Highest background priority: adjacent frames inside current burst stack (for 0ms wheel scrub!) */
+    if(_lbActiveBurst && Array.isArray(_lbActiveBurst.items) && _lbActiveBurst.items.length >= 2){
+      const bItems = _lbActiveBurst.items;
+      const bCur = Math.max(0, bItems.findIndex(x => Number(x.id) === Number(_lbActiveBurst.activeId)));
+      [1, -1, 2, 3, -2, 4].forEach((off, rank) => {
+        const m = bItems[bCur + off];
+        if(m && m.primary_kind === 'photo' && m.preview_url){
+          keepUrls.add(m.preview_url);
+          warmIds.push(m.id);
+          jobs.push({ url: m.preview_url, priority: 2 + rank });
+        }
+      });
+    }
+
+    /* 2. Direction-aware gallery lookahead + lookbehind */
+    for(let step = 1; step <= ahead; step++){
+      const it = lastItems[idx + step * dir];
+      if(it && it.primary_kind === 'photo' && it.preview_url){
+        keepUrls.add(it.preview_url);
+        warmIds.push(it.id);
+        jobs.push({ url: it.preview_url, priority: 10 + step * 2 });
+      }
+    }
+    for(let step = 1; step <= behind; step++){
+      const it = lastItems[idx - step * dir];
+      if(it && it.primary_kind === 'photo' && it.preview_url){
+        keepUrls.add(it.preview_url);
+        warmIds.push(it.id);
+        jobs.push({ url: it.preview_url, priority: 13 + step * 3 });
+      }
+    }
+
+    /* Also hint 3 extra server-only warm IDs even deeper ahead (zero browser RAM!) */
+    for(let step = ahead + 1; step <= ahead + 4; step++){
+      const it = lastItems[idx + step * dir];
+      if(it && it.primary_kind === 'photo') warmIds.push(it.id);
+    }
+
+    cancelOutside(keepUrls);
+    warmServerBatch(warmIds);
+    jobs.forEach(j => enqueue(j.url, j.priority));
+    evict(keepUrls);
+  }
+
+  function trimToIdle(){
+    cancelOutside(new Set());
+    evict(null, isMob() ? 4 : 6);
+  }
+
+  function stats(){
+    return { entries: cache.size, decodedMB: +(totalDecodedBytes / 1048576).toFixed(1), inflight: inflight.size, queued: queue.length };
+  }
+
+  return { getReadySrc, has, loadNow, enqueue, scheduleDeepWindow, warmServerBatch, trimToIdle, stats };
+})();
+
+/* Free GPU/RAM automatically when tab goes to background */
+document.addEventListener('visibilitychange', () => {
+  if(document.hidden && lbIdx < 0) PreviewPool.trimToIdle();
+});
+
+/* Hover (55ms intent) + Pointerdown (0ms) Speculative Prefetch on Gallery Cards */
+(function initCardSpeculativePrefetch(){
+  let hoverTimer = null;
+  const host = document.getElementById('contentContainer');
+  if(!host) return;
+  function warmCardEl(target, immediate=false){
+    const card = target && target.closest ? target.closest('.card[data-idx]') : null;
+    if(!card || selectMode) return;
+    const idx = Number(card.getAttribute('data-idx'));
+    const it = lastItems[idx];
+    if(!it || it.primary_kind !== 'photo' || !it.preview_url) return;
+    if(immediate){
+      PreviewPool.enqueue(it.preview_url, 1);
+      const nxt = lastItems[idx + 1];
+      PreviewPool.warmServerBatch([it.id, nxt && nxt.id]);
+    } else {
+      clearTimeout(hoverTimer);
+      hoverTimer = setTimeout(() => {
+        PreviewPool.enqueue(it.preview_url, 2);
+        PreviewPool.warmServerBatch([it.id]);
+      }, 55);
+    }
+  }
+  host.addEventListener('pointerover', e => {
+    if(e.pointerType === 'mouse') warmCardEl(e.target, false);
+  }, {passive:true});
+  host.addEventListener('pointerout', e => {
+    if(e.pointerType === 'mouse') clearTimeout(hoverTimer);
+  }, {passive:true});
+  host.addEventListener('pointerdown', e => {
+    warmCardEl(e.target, true);
+  }, {passive:true});
+})();
+
+const lbLoadedHdUrls = { has: (u) => PreviewPool.has(u) };
+function _markHdLoaded(_url){}
 
 function _fmtSec(sec){
   if(!isFinite(sec) || sec < 0) sec = 0;
@@ -5590,18 +5856,18 @@ function renderSlideHtml(idx, isCurr){
     return `<div class="lb-rot-wrap"><div class="lb-photo-frame"><img class="lb-media" src="${it.thumb_url}" onload="_fitPhotoFrame(this)" alt="" /></div></div>`;
   }
   const targetUrl = isCurr ? _getLbTargetUrl(it) : (lbOriginalMode ? `/original-view/${it.id}` : it.preview_url);
-  const alreadyHd = lbLoadedHdUrls.has(targetUrl);
+  const readyBlob = PreviewPool.getReadySrc(targetUrl);
   if(isCurr){
-    if(alreadyHd){
-      return `<div class="lb-rot-wrap" id="lbRotWrap"><div class="lb-photo-frame" id="lbPhotoFrame"><img id="lbImg" class="lb-media" src="${targetUrl}" onload="_fitPhotoFrame(this)" onerror="this.src='${it.thumb_url}'" alt="" /></div></div>`;
+    if(readyBlob){
+      return `<div class="lb-rot-wrap" id="lbRotWrap"><div class="lb-photo-frame" id="lbPhotoFrame"><img id="lbImg" class="lb-media" src="${readyBlob}" onload="_fitPhotoFrame(this)" onerror="this.src='${it.thumb_url}'" alt="" /></div></div>`;
     }
     return `<div class="lb-rot-wrap" id="lbRotWrap"><div class="lb-photo-frame" id="lbPhotoFrame"><img id="lbImg" class="lb-media" src="${it.thumb_url}" onload="_fitPhotoFrame(this)" alt="" /><img id="lbImgHd" class="lb-media lb-hd-overlay" alt="" /></div></div>`;
   }
-  const sideUrl = alreadyHd ? targetUrl : it.thumb_url;
+  const sideUrl = readyBlob || it.thumb_url;
   return `<div class="lb-rot-wrap"><div class="lb-photo-frame"><img class="lb-media" src="${sideUrl}" onload="_fitPhotoFrame(this)" onerror="this.src='${it.thumb_url}'" alt="" /></div></div>`;
 }
 
-/* Progressive dwell-triggered HD upgrade (waits 360ms before fetching HD; skips completely if already loaded once!) */
+/* Zero-delay foreground HD upgrade + direction-aware deep prefetch queue & server batch warm */
 function scheduleProgressiveHdLoad(idx, immediate=false){
   clearTimeout(lbHdTimer);
   const myToken = ++lbHdToken;
@@ -5611,45 +5877,37 @@ function scheduleProgressiveHdLoad(idx, immediate=false){
   const targetUrl = _getLbTargetUrl(it);
   if(!targetUrl || targetUrl === it.thumb_url) return;
 
-  const warmNext = () => {
-    const nxt = lastItems[idx + 1];
-    if(nxt && nxt.primary_kind === 'photo' && !lbOriginalMode && !lbLoadedHdUrls.has(nxt.preview_url)){
-      const nextUrl = nxt.preview_url;
-      lbWarmImg = new Image();
-      lbWarmImg.decoding = 'async';
-      lbWarmImg.onload = () => { _markHdLoaded(nextUrl); };
-      lbWarmImg.src = nextUrl;
+  /* Already decoded in GPU/RAM PreviewPool -> 0ms instant sharp frame + schedule deep window! */
+  const cachedBlob = PreviewPool.getReadySrc(targetUrl);
+  if(cachedBlob){
+    const hdEl = document.getElementById('lbImgHd');
+    if(hdEl && !hdEl.classList.contains('loaded')){
+      hdEl.src = cachedBlob;
+      hdEl.classList.add('loaded');
     }
-  };
-
-  /* Already loaded once -> no thumbnail-to-HD secondary transition needed! */
-  if(lbLoadedHdUrls.has(targetUrl)){
-    warmNext();
+    PreviewPool.scheduleDeepWindow(idx, lbSwipeDir);
     return;
   }
 
-  const delay = immediate ? 16 : 360;
-  lbHdTimer = setTimeout(() => {
+  /* 0ms on direct open/burst scrub, 40ms micro-debounce on ultra-fast consecutive swipes (was 360ms!) */
+  const delay = immediate ? 0 : 40;
+  lbHdTimer = setTimeout(async () => {
     if(myToken !== lbHdToken || lbIdx !== idx) return;
-    const loader = new Image();
-    loader.decoding = 'async';
-    loader.onload = () => {
-      _markHdLoaded(targetUrl);
+    /* Start server pre-warm in parallel while foreground fetches */
+    PreviewPool.scheduleDeepWindow(idx, lbSwipeDir);
+    const blobUrl = await PreviewPool.loadNow(targetUrl);
+    if(!blobUrl || myToken !== lbHdToken || lbIdx !== idx) return;
+    const hdEl = document.getElementById('lbImgHd');
+    const baseEl = document.getElementById('lbImg');
+    if(!hdEl) return;
+    hdEl.src = blobUrl;
+    if(baseEl){
+      hdEl.style.transform = baseEl.style.transform;
+    }
+    requestAnimationFrame(() => {
       if(myToken !== lbHdToken || lbIdx !== idx) return;
-      const hdEl = document.getElementById('lbImgHd');
-      const baseEl = document.getElementById('lbImg');
-      if(!hdEl) return;
-      hdEl.src = targetUrl;
-      if(baseEl){
-        hdEl.style.transform = baseEl.style.transform;
-      }
-      requestAnimationFrame(() => {
-        if(myToken !== lbHdToken || lbIdx !== idx) return;
-        hdEl.classList.add('loaded');
-        warmNext();
-      });
-    };
-    loader.src = targetUrl;
+      hdEl.classList.add('loaded');
+    });
   }, delay);
 }
 
@@ -5842,6 +6100,7 @@ function closeLightbox(fromPopstate=false){
     document.getElementById('lbSlideCurr').innerHTML = '';
     document.getElementById('lbSlideNext').innerHTML = '';
     syncStatusBarColor();
+    PreviewPool.trimToIdle();
   };
 
   if(wasStackSession || !fromRect || fromRect.width < 10 || !thumbEl || !closingItem || !closingItem.thumb_url || window.matchMedia('(prefers-reduced-motion: reduce)').matches){
@@ -6004,7 +6263,7 @@ function renderLightboxCarousel(animClass=''){
   _syncLbWheelPill();
   _syncLightboxBurstFilmstrip(it);
   _scheduleAutoCheckpoint(it);
-  scheduleProgressiveHdLoad(lbIdx, false);
+  scheduleProgressiveHdLoad(lbIdx, !animClass);
 
   if(!_lbSavedGalleryState && lbIdx >= lastItems.length - 5 && lastItems.length < currentTotal){
     loadMore();
@@ -6046,6 +6305,7 @@ function renderLbSheet(it){
 
 function stepLightbox(delta, useSsAnim=false, durMs=275){
   if(lbIdx < 0 || lbTransitioning) return;
+  lbSwipeDir = delta >= 0 ? 1 : -1;
   let next = lbIdx + delta;
   if(next < 0){
     if(useSsAnim && ssLoop) next = lastItems.length - 1; else return;
@@ -8785,6 +9045,7 @@ async function _syncLightboxBurstFilmstrip(it){
     if(lbIdx >= 0 && lastItems[lbIdx] && lastItems[lbIdx].burst_group_id === gid){
       _lbActiveBurst = { groupId: gid, items: members.slice(), activeId: lastItems[lbIdx].id };
       _renderLightboxFilmstrip();
+      PreviewPool.scheduleDeepWindow(lbIdx, lbSwipeDir);
     }
   } catch(_){}
 }

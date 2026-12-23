@@ -65,6 +65,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "ingest_include_sony_video": True,  # P1-6: Include PRIVATE\M4ROOT\CLIP
     "extra_volumes": [],                # Optional host-local persistent volumes [{id, label, root_path, space, kind, read_only}]
     "libraries": [],                    # v1.2+ Customizable multi-library definitions [{id, name, icon, color, roots, default_folder, is_private}]
+    "preview_cache_max_mb": 3072,       # Bounded disk LRU cap for HD preview cache (MB)
+    "preview_cache_max_files": 12000,   # Bounded max cached preview files before LRU GC
     "smart_scraper": {                  # v1.2+ Zero-Perception Smart Scraper config
         "mode": "auto",                 # "auto" | "viewport_only" | "manual"
         "hot_interval_sec": 20,

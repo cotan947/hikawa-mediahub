@@ -14,5 +14,14 @@ data/
 thumbs/
 previews/
 .mediahub_trash/
+.venv_mcp/
+tether_staging/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.keystore
+*.jks
+*.apk
 .DS_Store
 Thumbs.db

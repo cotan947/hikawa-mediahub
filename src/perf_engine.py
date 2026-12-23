@@ -285,10 +285,12 @@ class FolderTreeIndex:
                 parent = "\\".join(parts[:i])
                 if not parent:
                     continue
-                if space == "shoot" and shoot_prefix and not is_shoot_fn(parent):
-                    continue
-                if space == "private" and len(parent) <= 2 and parent.endswith(":"):
-                    continue
+                if shoot_prefix:
+                    if not is_shoot_fn(parent):
+                        continue
+                else:
+                    if len(parent) <= 2 and parent.endswith(":"):
+                        continue
                 anc = _ensure_node(parent)
                 anc["count"] += direct_cnt
                 anc["total_bytes"] += direct_bytes

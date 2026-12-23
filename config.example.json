@@ -7,5 +7,21 @@
   "private_roots": [],
   "p2p_virtual_ip": "",
   "smb_mounts": [],
-  "known_device_folders": {}
+  "known_device_folders": {},
+  "auth_mode": "write_only",
+  "mcp_enabled": false,
+  "mcp_allow_private": false,
+  "tether_ftp_enabled": false,
+  "tether_ftp_port": 2121,
+  "ui_stack_pairs_default": true,
+  "extra_volumes": [],
+  "libraries": [],
+  "smart_scraper": {
+    "mode": "auto",
+    "hot_interval_sec": 20,
+    "warm_interval_sec": 900,
+    "idle_sleep_min": 10,
+    "daily_patrol_hour": 3,
+    "daily_patrol_minute": 30
+  }
 }

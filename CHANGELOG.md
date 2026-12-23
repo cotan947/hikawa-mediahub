@@ -2,6 +2,39 @@
 
 All notable changes to **Hikawa MediaHub** are documented in this file.
 
+## [1.2.0] - 2026-12-23
+
+### Added — Smart Photo Stacking 2.0 ("Filter-Penetrating Stacking") (`src/stack_manager.py`, `src/mediahub_server.py`, `src/web/index.html`)
+- **Two-tier clean stacking semantics**: Atomic same-directory `RAW+JPG` pair binding (`stack_hidden`) + temporal burst & user manual stacks (`stack_max_rating`, `stack_rated_count`, `stack_manual`, `cover_pinned`, `stack_color_label`).
+- **3-State Stack Mode (`smart` / `strict` / `flat`)**: Default `smart` mode collapses bursts cleanly during browsing (with `连拍 ×N · K张★` badges and `stack_max_rating` rating sort) while **automatically penetrating** burst stacks whenever rating, color, group, tag, or search filters are active (displaying `来自连拍 pos/N` origin pills).
+- **Logical Photo Tag Counts**: `/api/tags?stack_pairs=1` counts logical photos (`stack_hidden = 0`), eliminating 2× RAW+JPG tag count inflation.
+- **Auto-Cover Promotion & Manual Pinning**: Rating a hidden burst frame higher than the current cover automatically promotes it to cover while keeping `burst_group_id` immutable; explicit `POST /api/stacks/burst/{id}/cover` pins cover (`cover_pinned = 1`).
+- **Manual Stack & Unstack APIs**: `POST /api/stacks/manual/create` and `POST /api/stacks/manual/unstack` lock user choices (`stack_manual = 1`) across rescans.
+- **Zero-Modal-Jump UX**: Grid **Inline Accordion Expansion** (`.burst-inline-tray`) with `8× Compare`, `Keep Rated / Recycle Rejects`, `Pin Cover`, and `Unstack`; **Lightbox Bottom Burst Filmstrip** (`[`/`]` scrub) and in-Lightbox **`JPG | RAW`** toggle.
+
+### Added — PC Mouse-Wheel 3-Mode Culling & Side-Button Switching (`src/web/index.html`)
+- **Wheel Primary Mode Engine**: Defaults to `stack` (wheel scrubs frames inside the current burst stack; smartly falls back to prev/next photo on single photos).
+- **Mouse Side-Button Mode Cycling**: Pressing Mouse Side Button 4 (`button === 3`) or Button 5 (`button === 4`) cycles wheel primary mode between **Stack Frame Scrub** ↔ **Switch Photo/Stack** ↔ **Smooth Zoom (1×–6×)**, backed by a dual-layer capture + `popstate` anti-browser-back guard, PC left-click drag pan when zoomed, double-click zoom toggle, `Ctrl+Wheel` universal zoom, `M` keyboard fallback, and animated `#lbWheelPill` / `#lbModeHud`.
+
+### Added — Photo/Stack Color Labels, Custom Groups & Cull Progress Checkpoints (`src/media_tag_engine.py`, `src/stack_manager.py`, `src/mediahub_server.py`, `src/web/index.html`)
+- **Lightroom/digiKam-Compatible Color Labels & Custom Groups**: 5 colors (`red`, `yellow`, `green`, `blue`, `purple`, Lightbox hotkeys `6/7/8/9/P`) + custom `cull_group` names (`G` hotkey), written to SQLite, `Color/*` & `Group/*` tags, and standard XMP `xmp:Label` sidecars; supports both single-frame and whole-stack (`apply_to_stack=true`) updates.
+- **Cross-Device Cull Progress Checkpoints (`cull_checkpoints`)**: `GET/POST/DELETE /api/cull/checkpoint` and `GET /api/cull/groups` persist per-folder & per-library resume anchors. Supports manual pinning (`B` hotkey / `📍 标记进度`) protected from silent auto-trail overwrites, plus a floating **`📍 上次选到 · ⚡ 定位 / 继续看图`** resume banner with auto-pagination scroll & pulse highlight.
+
+### Added — Zero-Perception Smart Scraping Engine (`src/smart_scraper.py`, `src/config_manager.py`)
+- **Dual Monitoring**: Win32 `ReadDirectoryChangesW` kernel watcher (pure `ctypes`, 0% idle CPU) for local fixed disks + 3-tier SMB directory `st_mtime` radar (`L0` `<0.5ms` viewport check on `/api/browse`, `L1` 20s hot dirs while active, `L2` 15m warm dirs, `L3` **10-min Idle NAS Sleep Guard** with 0 SMB touches + **1× daily quiet patrol at 03:30** configurable).
+- **File-Settle Gate, Echo Suppression & Move/Rename Survival**: Ignores `.tmp/.part/~$` temporary files, suppresses `.xmp`/CRUD self-write echoes, matches externally moved/renamed files via `size_bytes + 64KB BLAKE2b quick_hash` to reuse thumbnails/ratings/tags, and streams quiet SSE deltas via `GET /api/scraper/stream` (excluded from GZip).
+
+### Added — Workstation v1.2 Ecosystem (`android/`, `src/auth_manager.py`, `src/volume_manager.py`, `src/tether_ingest.py`, `src/mcp_server.py`, `src/agent_ops.py`)
+- **Native Android App (`v1.2.6`)**: Kotlin + WebView wrapper embedding VPN-less `easytier-core` (`--no-tun`, dual-stack IPv4+IPv6 hole-punch, 1-click config import, 1–2s cold-start connection, live diagnostics).
+- **Custom Multi-Library CRUD & Multi-Select Overhaul**: Create/edit/reorder/delete unlimited libraries with sliding pill transitions; collapsible batch dock with PC `Shift`/`Ctrl` multi-select & mobile rubber-band slide-to-select.
+- **Local Volumes, SD Card Ingest & Wireless Camera FTP Tether**: Persistent local disk mounting, zero-upload browser-local directory compare, deduped Sony/Fuji SD card ingest (`DCIM` + `M4ROOT` video), and live camera FTP receiver with SSE deck.
+- **Device-Token Auth & Single-Writer MCP Bridge**: `write_only` QR pairing auth, opt-in `mcp_server.py` with unconditional private contact-sheet block (403) and transactional `Plan → Commit → Undo` safety.
+
+### Testing
+- Added `tests/test_smart_stack_and_scraper.py` (6/6 passing) and `tests/test_v12_foundation.py` (7/7 passing) alongside `tests/test_v11_crud_and_perf.py`.
+
+---
+
 ## [1.1.0] - 2026-12-20
 
 ### Added — Folder View Full CRUD & Cross-Device UX (`src/fs_manager.py`, `src/mediahub_server.py`)

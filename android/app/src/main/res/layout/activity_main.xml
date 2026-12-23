@@ -1,0 +1,428 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootFrame"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#F2FBF9">
+
+    <WebView
+        android:id="@+id/webView"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Splash / Auto-Connecting Overlay -->
+    <LinearLayout
+        android:id="@+id/splashOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#F2FBF9"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="28dp">
+
+        <ImageView
+            android:layout_width="80dp"
+            android:layout_height="80dp"
+            android:contentDescription="Hikawa MediaHub"
+            android:src="@mipmap/ic_launcher" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:text="Hikawa MediaHub"
+            android:textColor="#103632"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="v1.2.6 · 内置免 VPN EasyTier P2P"
+            android:textColor="#4B7B75"
+            android:textSize="13sp" />
+
+        <ProgressBar
+            android:id="@+id/splashProgress"
+            android:layout_width="36dp"
+            android:layout_height="36dp"
+            android:layout_marginTop="24dp"
+            android:indeterminateTint="#32C5B5" />
+
+        <TextView
+            android:id="@+id/splashStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:gravity="center"
+            android:lineSpacingExtra="4dp"
+            android:text="正在探测连接..."
+            android:textColor="#2C524E"
+            android:textSize="14sp" />
+
+        <TextView
+            android:id="@+id/splashLogPreview"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:background="#101A19"
+            android:fontFamily="monospace"
+            android:maxLines="7"
+            android:padding="10dp"
+            android:textColor="#A7F3E7"
+            android:textSize="10.5sp"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/btnSplashRetry"
+                style="@style/Widget.Material3.Button.OutlinedButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="重新连接" />
+
+            <Button
+                android:id="@+id/btnSplashSettings"
+                style="@style/Widget.Material3.Button"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="10dp"
+                android:backgroundTint="#32C5B5"
+                android:text="连接设置"
+                android:textColor="#FFFFFF" />
+        </LinearLayout>
+
+        <Button
+            android:id="@+id/btnSplashCopyLog"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:text="📋 一键复制完整诊断日志" />
+    </LinearLayout>
+
+    <!-- Native Connection & Built-In EasyTier P2P Settings Sheet -->
+    <ScrollView
+        android:id="@+id/settingsOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#F7FCFB"
+        android:fillViewport="true"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:padding="20dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="连接与内置 P2P 设置"
+                    android:textColor="#103632"
+                    android:textSize="20sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnCloseSettings"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="返回图库" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvP2pStatus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:background="#E3F7F4"
+                android:padding="12dp"
+                android:text="状态加载中..."
+                android:textColor="#124A44"
+                android:textSize="13sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:text="连接策略"
+                android:textColor="#103632"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/rgMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp">
+
+                <RadioButton
+                    android:id="@+id/rbAuto"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:text="自动优选（在家直连局域网，出门自动启内置 P2P）" />
+
+                <RadioButton
+                    android:id="@+id/rbLan"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="仅局域网直连" />
+
+                <RadioButton
+                    android:id="@+id/rbP2p"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:text="强制走内置免 VPN EasyTier P2P 隧道" />
+            </RadioGroup>
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="局域网地址 (LAN)"
+                android:textColor="#4B7B75"
+                android:textSize="12sp" />
+
+            <EditText
+                android:id="@+id/etLanUrl"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:hint="http://192.168.1.100:8765"
+                android:inputType="textUri" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="内置 EasyTier P2P 参数（免 VPN 权限，不冲突代理）"
+                android:textColor="#103632"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <EditText
+                    android:id="@+id/etP2pIp"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="2"
+                    android:hint="家里电脑虚拟 IP (如 10.126.126.1)"
+                    android:inputType="textUri" />
+
+                <EditText
+                    android:id="@+id/etP2pPort"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:hint="端口 8765"
+                    android:inputType="number" />
+            </LinearLayout>
+
+            <EditText
+                android:id="@+id/etNetName"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:hint="EasyTier 网络名称 (--network-name)"
+                android:inputType="textNoSuggestions" />
+
+            <EditText
+                android:id="@+id/etNetSecret"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:hint="EasyTier 网络密钥 (--network-secret)"
+                android:inputType="textPassword" />
+
+            <EditText
+                android:id="@+id/etPeerUrl"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:hint="中继节点 (默认 tcp://easytier.weiai.org.cn:11010,udp://et-cn-02.kivotos.online:11010)"
+                android:inputType="textUri" />
+
+            <CheckBox
+                android:id="@+id/chkKeepScreen"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:checked="true"
+                android:text="审片 / 无线相机监看时保持屏幕常亮" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/btnSaveAndConnect"
+                    style="@style/Widget.Material3.Button"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:backgroundTint="#32C5B5"
+                    android:text="保存并立即连接"
+                    android:textColor="#FFFFFF" />
+
+                <Button
+                    android:id="@+id/btnStopP2p"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="10dp"
+                    android:text="停止 P2P" />
+            </LinearLayout>
+
+            <!-- One-Click Bulk Config Import Box -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="20dp"
+                android:background="#E9F9F6"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="⚡ 一键配置导入框"
+                        android:textColor="#103632"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <Button
+                        android:id="@+id/btnExportConfig"
+                        style="@style/Widget.Material3.Button.TextButton"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:minHeight="32dp"
+                        android:text="复制当前配置" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="直接粘贴整段配置（支持 Key=Value / 中文标签 / JSON / EasyTier TOML / CLI 命令），自动识别填入全部参数。"
+                    android:textColor="#4B7B75"
+                    android:textSize="12sp" />
+
+                <EditText
+                    android:id="@+id/etQuickImport"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="#FFFFFF"
+                    android:fontFamily="monospace"
+                    android:gravity="top|start"
+                    android:hint="例如：\nlan_url=http://192.168.1.100:8765\np2p_ip=10.126.126.1\np2p_port=8765\nnetwork_name=...\nnetwork_secret=...\npeer_url=tcp://easytier.weiai.org.cn:11010,udp://et-cn-02.kivotos.online:11010"
+                    android:inputType="textMultiLine|textNoSuggestions"
+                    android:minLines="5"
+                    android:padding="10dp"
+                    android:textColor="#103632"
+                    android:textSize="12sp" />
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    android:orientation="horizontal">
+
+                    <Button
+                        android:id="@+id/btnPasteImport"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:maxLines="1"
+                        android:text="粘贴填入" />
+
+                    <Button
+                        android:id="@+id/btnImportAndConnect"
+                        style="@style/Widget.Material3.Button"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:backgroundTint="#EE5F9B"
+                        android:maxLines="1"
+                        android:text="导入并连接"
+                        android:textColor="#FFFFFF" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="18dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="EasyTier 实时诊断日志"
+                    android:textColor="#4B7B75"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/btnCopyLogs"
+                    style="@style/Widget.Material3.Button"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:backgroundTint="#32C5B5"
+                    android:text="📋 复制完整日志"
+                    android:textColor="#FFFFFF" />
+
+                <Button
+                    android:id="@+id/btnRefreshLogs"
+                    style="@style/Widget.Material3.Button.TextButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="刷新" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/tvP2pLogs"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:background="#101A19"
+                android:fontFamily="monospace"
+                android:padding="10dp"
+                android:textColor="#A7F3E7"
+                android:textSize="11sp" />
+        </LinearLayout>
+    </ScrollView>
+</FrameLayout>

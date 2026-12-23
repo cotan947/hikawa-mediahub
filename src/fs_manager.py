@@ -36,8 +36,27 @@ from media_tag_engine import (
     index_single_file,
     upsert_asset,
 )
+from stack_manager import get_stack_partners, recompute_stack_for_dirs
 
 TRASH_DIR_NAME = ".mediahub_trash"
+
+
+def _expand_ids_with_partners(conn: sqlite3.Connection, asset_ids: List[int], sync_pair: bool) -> List[int]:
+    if not sync_pair or not asset_ids:
+        return list(asset_ids)
+    out: List[int] = []
+    seen = set()
+    for aid in asset_ids:
+        iaid = int(aid)
+        if iaid not in seen:
+            seen.add(iaid)
+            out.append(iaid)
+        for p in get_stack_partners(conn, iaid):
+            pid = int(p["id"])
+            if pid not in seen:
+                seen.add(pid)
+                out.append(pid)
+    return out
 
 _INVALID_NAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _RESERVED_WIN_NAMES = {
@@ -285,6 +304,7 @@ def _index_any_file_to_db(conn: sqlite3.Connection, fpath: Path) -> Dict[str, An
     if ext in ALL_SUPPORTED_EXTS:
         res = index_single_file(conn, fpath, write_xmp=True, make_thumbs=True)
         if res and res.get("id"):
+            recompute_stack_for_dirs(conn, [str(fpath.parent)])
             row = conn.execute(
                 "SELECT id, path, filename, dir_path, ext, primary_kind, size_bytes, capture_time, rating, thumb_name, tags_json "
                 "FROM assets WHERE id = ?",
@@ -313,6 +333,7 @@ def _index_any_file_to_db(conn: sqlite3.Connection, fpath: Path) -> Dict[str, An
         "FROM assets WHERE path = ?",
         (str(fpath),),
     ).fetchone()
+    recompute_stack_for_dirs(conn, [str(fpath.parent)])
     return _row_to_item(row) if row else {"id": 0, "path": str(fpath), "filename": fpath.name}
 
 
@@ -499,6 +520,7 @@ def rename_entry(
     asset_id: Optional[int] = None,
     folder_path: str = "",
     bookmarks_io: Optional[Tuple[Callable[[], List[Dict[str, Any]]], Callable[[List[Dict[str, Any]]], None]]] = None,
+    sync_pair: bool = False,
 ) -> Dict[str, Any]:
     clean_new = validate_entry_name(new_name)
 
@@ -508,6 +530,7 @@ def rename_entry(
         row = conn.execute("SELECT id, path, filename, dir_path FROM assets WHERE id = ?", (asset_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="File asset not found")
+        partners = get_stack_partners(conn, asset_id) if sync_pair else []
         src = validate_managed_path(row["path"], allowed_roots, allow_root=False, must_exist=True)
         dest = src.parent / clean_new
         if norm_path_key(str(src)) == norm_path_key(str(dest)):
@@ -540,8 +563,36 @@ def rename_entry(
             "UPDATE assets SET path = ?, filename = ?, ext = ? WHERE id = ?",
             (str(dest), dest.name, dest.suffix.lower(), asset_id),
         )
+        synced_partners: List[str] = []
+        new_stem = dest.stem
+        for pt in partners:
+            try:
+                psrc = validate_managed_path(pt["path"], allowed_roots, allow_root=False, must_exist=True)
+                pdest = psrc.parent / f"{new_stem}{psrc.suffix}"
+                if norm_path_key(str(psrc)) != norm_path_key(str(pdest)) and not pdest.exists():
+                    os.rename(psrc, pdest)
+                    psrc_xmp = Path(f"{psrc}.xmp")
+                    if psrc_xmp.exists():
+                        shutil.move(str(psrc_xmp), f"{pdest}.xmp")
+                    conn.execute(
+                        "UPDATE assets SET path = ?, filename = ?, ext = ? WHERE id = ?",
+                        (str(pdest), pdest.name, pdest.suffix.lower(), int(pt["id"])),
+                    )
+                    synced_partners.append(pdest.name)
+            except Exception:
+                pass
         conn.commit()
-        return {"ok": True, "target_type": "file", "id": asset_id, "old_path": str(src), "path": str(dest), "filename": dest.name}
+        recompute_stack_for_dirs(conn, [str(src.parent)])
+        return {
+            "ok": True,
+            "target_type": "file",
+            "id": asset_id,
+            "old_path": str(src),
+            "path": str(dest),
+            "new_path": str(dest),
+            "filename": dest.name,
+            "synced_partners": synced_partners,
+        }
 
     if target_type == "folder":
         src_dir = validate_managed_path(folder_path, allowed_roots, allow_root=False, must_exist=True)
@@ -580,6 +631,8 @@ def rename_entry(
                 updates,
             )
         conn.commit()
+        if updates:
+            recompute_stack_for_dirs(conn, {u[1] for u in updates})
         _sync_bookmarks_prefix(bookmarks_io, old_str, new_str)
         invalidate_disk_subdir_cache(str(src_dir.parent))
         invalidate_disk_subdir_cache(old_str)
@@ -588,6 +641,7 @@ def rename_entry(
             "target_type": "folder",
             "old_path": old_str,
             "path": new_str,
+            "new_path": new_str,
             "name": dest_dir.name,
             "updated_assets": len(updates),
         }
@@ -604,6 +658,7 @@ def transfer_entries(
     conflict: str,
     allowed_roots: List[str],
     bookmarks_io: Optional[Tuple[Callable[[], List[Dict[str, Any]]], Callable[[List[Dict[str, Any]]], None]]] = None,
+    sync_pair: bool = False,
 ) -> Dict[str, Any]:
     """Move or copy mixed files and folders into dest_dir with full DB + XMP sync."""
     if mode not in ("move", "copy"):
@@ -612,11 +667,14 @@ def transfer_entries(
     if not dest_root.is_dir():
         raise HTTPException(status_code=400, detail="Destination is not a directory")
 
+    asset_ids = _expand_ids_with_partners(conn, asset_ids, sync_pair)
     moved_files = 0
     moved_folders = 0
     skipped = 0
     errors: List[str] = []
     affected_ids: List[int] = []
+    created_paths: List[str] = []
+    touched_dirs = {str(dest_root)}
 
     # 1. Process individual files
     if asset_ids:
@@ -648,6 +706,7 @@ def transfer_entries(
                 src_xmp = Path(f"{src}.xmp")
                 dest_xmp = Path(f"{target}.xmp")
                 if mode == "move":
+                    touched_dirs.add(str(src.parent))
                     shutil.move(str(src), str(target))
                     if src_xmp.exists():
                         shutil.move(str(src_xmp), str(dest_xmp))
@@ -663,6 +722,7 @@ def transfer_entries(
                         shutil.copy2(str(src_xmp), str(dest_xmp))
                     new_id = _clone_asset_row_in_db(conn, r, target)
                     affected_ids.append(new_id)
+                    created_paths.append(str(target))
                 moved_files += 1
             except HTTPException as he:
                 errors.append(f"{r['filename']}: {he.detail}")
@@ -740,6 +800,7 @@ def transfer_entries(
             errors.append(f"{raw_fp}: {exc}")
 
     conn.commit()
+    recompute_stack_for_dirs(conn, touched_dirs)
     return {
         "ok": True,
         "mode": mode,
@@ -748,6 +809,7 @@ def transfer_entries(
         "processed_folders": moved_folders,
         "skipped": skipped,
         "affected_ids": affected_ids,
+        "created_paths": created_paths,
         "errors": errors[:20],
     }
 
@@ -778,18 +840,21 @@ def delete_entries(
     permanent: bool,
     allowed_roots: List[str],
     bookmarks_io: Optional[Tuple[Callable[[], List[Dict[str, Any]]], Callable[[List[Dict[str, Any]]], None]]] = None,
+    sync_pair: bool = False,
 ) -> Dict[str, Any]:
     """
     Delete selected files and/or folders.
     When permanent=False (default), moves targets into <library_root>/.mediahub_trash/<trash_id>/
     with a full manifest for instant 1-click Undo restore via restore_trash_entry().
     """
+    asset_ids = _expand_ids_with_partners(conn, asset_ids, sync_pair)
     trash_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
     deleted_files = 0
     deleted_folders = 0
     removed_ids: List[int] = []
     errors: List[str] = []
     trash_manifests: Dict[str, Dict[str, Any]] = {}
+    touched_dirs = set()
 
     def _get_trash_bucket(owning_root: str) -> Tuple[Path, Dict[str, Any]]:
         if owning_root not in trash_manifests:
@@ -850,6 +915,7 @@ def delete_entries(
                         )
                         manifest["assets"].append(_serialize_asset_with_tags(conn, r))
                 conn.execute("DELETE FROM assets WHERE id = ?", (r["id"],))
+                touched_dirs.add(str(src.parent))
                 removed_ids.append(int(r["id"]))
                 deleted_files += 1
             except HTTPException as he:
@@ -922,6 +988,8 @@ def delete_entries(
         saved_trash_id = trash_id
 
     conn.commit()
+    if touched_dirs:
+        recompute_stack_for_dirs(conn, touched_dirs)
     return {
         "ok": True,
         "permanent": permanent,
@@ -980,6 +1048,7 @@ def restore_trash_entry(
                 invalidate_disk_subdir_cache(str(orig.parent))
                 restored_folders += 1
 
+        restored_dirs = set()
         # Re-insert backed-up asset rows + tags
         for a in manifest.get("assets", []):
             ap = a["path"]
@@ -990,6 +1059,7 @@ def restore_trash_entry(
             p_obj = Path(ap)
             if not p_obj.exists():
                 continue
+            restored_dirs.add(str(p_obj.parent))
             conn.execute(
                 """
                 INSERT OR REPLACE INTO assets (
@@ -1022,6 +1092,8 @@ def restore_trash_entry(
                 )
 
         shutil.rmtree(str(tdir), ignore_errors=True)
+        if restored_dirs:
+            recompute_stack_for_dirs(conn, restored_dirs)
 
     if not found_any:
         raise HTTPException(status_code=404, detail="Trash entry not found or already restored")

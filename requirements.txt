@@ -4,3 +4,6 @@ pillow>=10.4.0
 pymupdf>=1.24.0
 qrcode[pil]>=7.4.2
 python-multipart>=0.0.9
+pyftpdlib>=2.0.0
+# Note: MCP adapter (`src/mcp_server.py`) runs in its own isolated `.venv_mcp`
+# containing only `mcp` and `httpx` to prevent Starlette/FastAPI dependency conflicts.

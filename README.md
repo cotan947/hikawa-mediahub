@@ -1,72 +1,58 @@
 # Hikawa MediaHub
 
-> A high-performance, non-destructive multi-dimensional NAS media & file management PWA with full PC & Mobile Folder View CRUD, 400x-class SQLite FTS5 & GZip query engine, automatic SMB discovery, 120Hz mobile gallery animations, side-by-side 1:1 compare view, 0–5★ rating & culling workflow, and P2P remote access.
+> A next-generation, AI-ready, non-destructive multi-dimensional NAS & local photo/media hub featuring **Smart Photo Stacking 2.0**, **PC Mouse-Wheel & Side-Button Culling**, **Color Labels / Custom Groups / Resume-Culling Checkpoints**, **Zero-Perception Smart Scraping**, **MCP AI Agent Interface**, **Wireless Camera FTP Tether**, **Native Android App with Built-in EasyTier P2P**, and **400x-class SQLite FTS5 & GZip query performance**.
 
-[English](#features) | [中文说明](#核心特性) | [Changelog](CHANGELOG.md)
-
----
-
-## What's New in v1.1.0
-
-- **Full Folder View File & Folder CRUD (PC + Mobile Native UX)**:
-  - Create folders, upload multi-file streams with live progress (click or OS drag-and-drop), create text/Markdown notes, rename files/folders (auto-syncing `.xmp` sidecars, SQLite index, and bookmarks), cut/copy/paste clipboard, interactive Move/Copy destination tree picker, folder/file properties modal, and **Safe Trash (`.mediahub_trash`) with 1-click Undo restore**.
-  - **PC UX**: Right-click context menu anchored to the pointer/trigger, internal drag-to-move onto subfolder cards/rows, external OS drag-to-upload overlay, and full keyboard shortcuts (`F2`, `Del`, `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+Shift+N`, `Esc`).
-  - **Mobile UX**: 450ms long-press with haptic feedback, card `⋮` quick trigger, Vaul-grade swipe-to-dismiss bottom action sheet with upward rubber-band damping, and floating `+` action button.
-- **>=10x Performance Architecture (`418.7x` Geometric Mean Speedup on 100k Assets)**:
-  - Thread-local persistent SQLite connection pool (`128MB` hot cache + `512MB mmap`), external-content **FTS5 `trigram`** full-text substring search (`831x` faster), pre-serialized JSON+GZip+ETag (`304 Not Modified`) response cache (`19,112x` faster), row-value keyset cursor pagination (`24.8x` faster at page 400), single-query O(1)-patched `FolderTreeIndex`, 16k `ASSET_META_CACHE` LRU, and `os.scandir()` directory traversal.
-- **Hikawa Hina × Pastel\*Palettes Flat-Concept Theme & Unified Material Origami Icons**:
-  - Default-enabled flat-concept skin (switchable alongside 4 studio palettes × Auto/Dark/Light) featuring top/bottom polka-dot bands, 5-member accent ribbon, 45° candy stripes, pixel-accurate traced SVG Pastel\*Palettes & 6-petal flower logos, smart scroll-triggered back-to-top flower pill, and 13 unified Google Material Origami CRUD SVG icons.
-- **Gated Precision Motion Design (Emil Kowalski Methodology)**:
-  - Canonical easing tokens (`--ease-out`, `--ease-in-out`, `--ease-drawer`), Vaul-grade gesture-driven mobile sheet, **`clip-path` 1.4s hold-to-confirm guard** for irreversible permanent deletes (while Safe Trash remains instant 1-click), trigger-anchored desktop context menus, interruptible GPU modals, smooth CSS Grid year→month accordion, and gentler `@media (prefers-reduced-motion: reduce)` fallbacks.
+[English](#whats-new-in-v120) | [中文说明](#v120-核心亮点中文) | [Changelog](CHANGELOG.md)
 
 ---
 
-## Features
+## What's New in v1.2.0
 
-- **Automatic SMB Discovery & Mounting**:
-  - Auto-detects existing mapped Windows SMB network drives (`net use`).
-  - Scans your local `/24` LAN subnet for SMB NAS devices (TCP 445) and enumerates shares.
-  - Built-in Web UI (`🔌`) to connect any `\\IP\Share` or `smb://IP/Share` with username, password, and drive letter — zero hardcoded local paths.
-- **High-Performance Indexing & Query Engine (`perf_engine.py`)**:
-  - Supports 270,000+ photos, RAWs (`.ARW/.RAF/.NEF/.CR3/.DNG/.RW2`), videos, audio, PDFs, Office docs, archives, and project files.
-  - Persistent SQLite pool with covering composite indexes, FTS5 `trigram` substring search, row-value keyset pagination, single-query O(1)-patched folder graph, pre-compressed GZip/ETag response cache, and 16k metadata LRU.
-- **Full Folder View CRUD & Safe Trash (`fs_manager.py`)**:
-  - Create folders, stream-upload multiple files, create text/Markdown notes, rename with `.xmp` sidecar & bookmark sync, move/copy via clipboard or folder picker, inspect directory stats, and safely delete to `.mediahub_trash` with 1-click Undo (or hold-to-confirm permanent delete).
-  - Strict managed-root path boundary guards prevent path traversal or root deletion.
-- **Non-Destructive XMP Sidecars**:
-  - Never modifies original media files on your NAS; stores tags, ratings, and calibrated timestamps in standard `<filename>.<ext>.xmp` sidecars (compatible with digiKam & Lightroom).
-- **Parallel Tag View & Folder View**:
-  - Switch seamlessly between **Tag View** (multi-dimensional cross-folder aggregation) and **Folder View** (physical directory tree with cover thumbnails, breadcrumbs, kind filters, recursive toggle, and mobile back-gesture navigation).
-- **120Hz Native-Grade Fullscreen Lightbox**:
-  - Uniform-scale + `clip-path` Hero open/close transitions (zero aspect distortion), pull-down-to-dismiss, nonlinear Swiper-style stacked card swipe with smooth rounded corners, `0ms` thumbnail-first + `360ms` dwell progressive HD loading with 120-entry LRU cache, `5×` pinch zoom, `R` 1:1 original mode, slideshow mode, and lazy-loaded video with swipe-to-seek timeline scrubbing.
-- **Photography Culling, Compare & Export Workflow**:
-  - **Compare View**: Mobile Top/Bottom & Desktop Left/Right synchronized zoom/pan (`8×`), `R` 1:1 original mode, and per-pane `0–5★` rating.
-  - **Unified 0–5★ Rating**: Automatically synced to `Rating/N星` tags and XMP sidecars.
-  - **NAS Organize & Cross-Device ZIP Export**: Organize selected/rated files into `<date_dir>/选片/(JPG|RAW|VIDEO)` (moving `.xmp` sidecars together), or package and download a ZIP archive (original or 1600px mobile-friendly HD) to phones and laptops.
-- **Concept & Studio Themes + Standalone PWA**:
-  - 5 curated palettes (**Hikawa Hina × Pastel\*Palettes** default + Obsidian Studio, Nordic Slate, Warm Gallery, Emerald Darkroom) × Auto / Dark / Light with circular View Transitions reveal, unified Google Material Origami SVG icons, and MiSans typography.
+- **Smart Photo Stacking 2.0 ("Filter-Penetrating Stacking")**:
+  - **Two-tier clean semantics**: Atomic same-directory `RAW+JPG` pair binding (`stack_hidden`) + temporal burst & user manual stacks (`burst_group_id`, `stack_max_rating`, `stack_rated_count`, `stack_manual`, `cover_pinned`).
+  - **3-State Stack Mode**: Cycle **Smart Stack (default)** → **Strict Cover** → **Expand All**. In Smart mode, bursts collapse cleanly during normal browsing (showing `连拍 ×N · K张★` badges and sorting by `stack_max_rating`), and **automatically penetrate** whenever you filter by stars, color labels, custom groups, tags, or search so hidden high-rated frames surface immediately with `来自连拍 pos/N` badges.
+  - **Auto-Cover Promotion & Manual Pin**: Rating a non-cover burst member higher than the current cover auto-promotes it to cover (unless pinned via `cover_pinned = 1`). Manual `Merge Stack` / `Unstack` edits survive rescans.
+  - **Zero-Modal-Jump UX**: Grid **Inline Accordion Expansion** (`.burst-inline-tray`) with `8× Compare`, `Keep Rated / Recycle Rejects (with Undo)`, `Pin Cover`, and `Unstack` — plus a translucent **Lightbox Bottom Burst Filmstrip** and in-Lightbox `JPG | RAW` rendition switch.
+- **PC Mouse-Wheel 3-Mode Culling & Side-Button Switching**:
+  - Scroll wheel inside Lightbox defaults to **scrubbing frames inside the current burst stack** (`stack` mode, with smart fallback on single photos).
+  - Press **Mouse Side Button 4 / 5** (or `M` key / topbar pill) to switch primary wheel mode between **Stack Frame Scrub** ↔ **Switch Photo/Stack** ↔ **Smooth Zoom (1×–6×)** with dual-layer anti-browser-back guard, PC left-click drag pan, double-click zoom, and `Ctrl+Wheel` universal zoom.
+- **Color Labels, Custom Groups & Cull Progress Checkpoints ("Resume Culling")**:
+  - **5 Lightroom/digiKam-compatible Color Labels** (`Red`, `Yellow`, `Green`, `Blue`, `Purple` via hotkeys `6/7/8/9/P` and `xmp:Label` + `Color/*` tags) & **Custom Cull Groups** (`G` hotkey, `Group/*` tags) supporting both **single photo** and **whole-stack (`apply_to_stack`)** coloring.
+  - **Cross-Device Resume-Culling Checkpoints**: Pin your exact culling progress (`B` hotkey or `📍 标记进度`, plus silent auto-trail that never overwrites manual pins). Reopening any folder or library displays a floating **`📍 上次选到: ... · ⚡ 定位 / 继续看图`** banner that auto-paginates, scrolls straight to the exact card, and pulses it into focus.
+- **Zero-Perception Smart Scraping Engine (`smart_scraper.py`)**:
+  - **Local fixed disks**: Pure `ctypes` Win32 `ReadDirectoryChangesW` kernel watcher (0% idle CPU).
+  - **NAS SMB shares**: 3-tier temperature-stratified `st_mtime` radar (`L0` `<0.5ms` viewport check on browse, `L1` 20s hot dirs while active, `L2` 15m warm dirs, `L3` **10-min Idle NAS Sleep Guard** with 0 SMB touches + **1× daily quiet patrol at 03:30** configurable).
+  - **Settle Gate & Move/Rename Survival**: Ignores `.tmp/.part/~$` partial writes, suppresses `.xmp`/CRUD self-write echoes, and matches externally moved/renamed NAS files via `size_bytes + 64KB BLAKE2b quick_hash` to preserve thumbnails, ratings, and tags without rebuilding.
+- **Native Android App (`v1.2.6`) with Built-in VPN-less EasyTier P2P (`android/`)**:
+  - Kotlin + WebView app embedding `easytier-core` (`--no-tun`, dual-stack IPv4+IPv6 hole-punch, 1-click config paste, 1–2s cold-start connection, live diagnostics).
+- **Custom Multi-Library CRUD, Local Disk Volumes, SD Card Full Ingest & Wireless Camera FTP Tether**:
+  - Create/edit/reorder/delete unlimited custom libraries with sliding pill transitions; mount persistent local volumes & zero-upload browser-local directories for 8× compare against NAS originals; Sony/Fuji SD card deduped ingest (`DCIM` + `PRIVATE\M4ROOT` video, never deletes card); live wireless FTP tether receiver with unbuffered SSE preview deck.
+- **Single-Writer MCP Server (`mcp_server.py`) & Device-Token Security (`auth_manager.py`)**:
+  - `write_only` QR-code device pairing (HttpOnly cookie / Bearer token), disabled-by-default opt-in MCP interface with privacy shield (private contact sheets unconditionally blocked 403), `Plan → Commit → Undo` transactional safety, and 409 fingerprint drift guard.
 
 ---
 
-## 核心特性
+## v1.2.0 核心亮点（中文）
 
-- **文件夹视图全功能增改删查（PC + 手机原生级交互）**：
-  - 支持新建文件夹、多文件流式上传（含实时进度与外部拖拽上传）、新建文本/Markdown 笔记、文件与文件夹重命名（自动同步 `.xmp` 伴随文件、数据库索引与收藏书签）、剪切/复制/粘贴剪贴板、树形移动/复制目录选择器、属性统计，以及 `.mediahub_trash` **安全回收站 + 一键撤销恢复**。
-  - **PC 端**：触发点锚定右键菜单、文件夹内拖放移动、系统文件拖入上传、完整快捷键（`F2` / `Del` / `Ctrl+A/C/X/V` / `Ctrl+Shift+N` / `Esc`）。
-  - **手机端**：450ms 长按震动触发、卡片 `⋮` 快捷入口、Vaul 级跟手下滑关闭与向上橡皮筋回弹底部抽屉、右下角悬浮 `+` 按钮、永久删除 `clip-path` 长按 1.4 秒防误触护盾。
-- **v1.1 极速性能引擎（10 万资产 7 项基准几何平均加速 418.7×）**：
-  - 线程本地 SQLite 持久连接池（128MB 缓存 + 512MB mmap）、SQLite **FTS5 `trigram`** 全文子串检索（`831×`）、预压缩 JSON+GZip+ETag（`304 Not Modified`）缓存（`19,112×`）、行值游标深翻页（`24.8×`）、单查询 O(1) 增量目录树索引与 `os.scandir()` 扫描器。
-- **冰川日菜 × Pastel\*Palettes 扁平概念皮肤 + 精细克制动效**：
-  - 默认开启（可在主题界面随时切换 5 套配色 × 跟随系统/深色/浅色），融合波点顶底栏、五人应援彩带、45° 薄荷樱粉糖果斜纹、矢量复刻 Pastel\*Palettes 与六瓣花徽标、滚动触发回顶花朵按钮，以及全套统一重绘的 Google Material 折纸 SVG 图标。
-- **SMB 自动识别、非破坏性 XMP、120Hz 全屏看图与专业选片闭环**：
-  - 完整保留并强化 v1.0 的 SMB 局域网扫描/挂载、标签↔文件夹双视图、等比 Hero 动画看图器、双图同步对比、0–5★ 打星、NAS 选片归档与跨设备 ZIP 打包下载。
+- **智能照片堆叠 2.0（穿透式叠堆）**：
+  - 工具栏三态切换：**智能叠堆（默认）→ 仅封面 → 全部展开**。平时折叠连拍与 RAW+JPG，封面直接显示 `连拍 ×N · K张★`；筛选星级/颜色/分组/标签/搜索时自动穿透连拍，将藏在堆内的高星帧直接展平并带 `来自连拍 pos/N` 徽章；逻辑照片计数彻底消除 RAW+JPG 重复计数。
+  - 给堆内高星帧打分自动晋升封面（手动固定封面受保护）；支持手工合并叠堆与拆散锁定；网格**行内手风琴平滑展开** + **灯箱底部连拍胶片条** + 灯箱内一键切换 `JPG | RAW`。
+- **PC 端滚轮堆内翻页 + 鼠标侧键三态切模**：
+  - 灯箱默认滚轮在当前连拍堆内 0ms 丝滑翻帧；按下**鼠标前后侧键**（或 `M` 键 / 顶栏胶囊）一键切换滚轮主功能：**堆内翻帧 ↔ 切换照片堆 ↔ 无级放大缩小（1×~6× + 左键拖拽平移）**，自带双层防浏览器后退护盾。
+- **照片/叠堆染色分组 + 选片进度锚点（绝不忘记上次选到哪）**：
+  - 5 色标（红/黄/绿/蓝/紫，支持 Lightroom 同款 `6/7/8/9/P` 快捷键与标准 `xmp:Label` 写入）+ 自定义选片分组（`G` 键），支持单张与**整组照片堆一键染色/分组**，且筛选自动穿透连拍。
+  - 支持 `B` 键 / 右键 / 灯箱底栏手动插旗「**📍 标记进度到这里**」（外加自动浏览轨迹记忆，绝不覆盖手动锚点）；下次打开目录顶部浮出「**📍 上次选到 · ⚡ 定位 / 继续看图**」，跨 PC 与手机自动翻页并高亮滚到原位。
+- **四级漏斗无感智能刮削引擎（默认每日 03:30 巡检）**：
+  - 本机盘采用 Win32 `ReadDirectoryChangesW` 零轮询监听；NAS SMB 盘采用视口即达 + 活跃轻扫 + **10 分钟无操作零唤醒休眠保护** + 每日一次静默巡检；支持文件写完稳定门控、`quick_hash` 跨目录移动/改名无损继承缩略图与评分标签，并通过 SSE 推送非打断刷新提示。
+- **原生安卓 App（内置免 VPN EasyTier P2P）、MCP AI 整理接口、多库自定义、读卡器导卡与相机无线 FTP 联机**：
+  - 覆盖从现场索尼 A7C II / 富士 X100F 拍摄传图、回家读卡器去重入库、AI/手动高速选片、NAS 归档到 5G 外网秒连看图的全链路工作台。
 
 ---
 
 ## Quick Start
 
 ### 1. Prerequisites
-- Python **3.12+** (with SQLite FTS5 enabled — included in official Windows Python 3.12+)
+- Python **3.12+** (with SQLite FTS5 enabled)
 - Optional native helpers (recommended via WinGet on Windows):
   - `OliverBetz.ExifTool` (RAW embedded preview extraction)
   - `Gyan.FFmpeg` (Video keyframe thumbnails & NVENC compression)
@@ -80,17 +66,18 @@ pip install -r requirements.txt
 python src/mediahub_server.py
 ```
 
-### 3. Run Automated Verification & 100k-Asset Benchmark
+### 3. Run Automated Verification Suites
+Run each suite in its own Python process (each configures an isolated temp `HIKAWA_DATA_DIR`):
 ```bash
+python -m unittest discover -s tests -p "test_smart_stack_and_scraper.py" -v
+python -m unittest discover -s tests -p "test_v12_foundation.py" -v
 python tests/test_v11_crud_and_perf.py
 ```
 
-### 4. First-Time SMB & Library Setup
+### 4. First-Time Setup
 1. Open `http://127.0.0.1:8765` in your browser.
-2. The **SMB & Storage Configuration** modal opens automatically on first run (or click the `🔌` button in the top bar anytime):
-   - Pick an auto-detected mapped SMB drive, **Scan LAN SMB**, or enter `\\IP\Share` + Username + Password to mount.
-   - Assign your Shoot / Private library roots and check **Start incremental background scan**.
-3. On mobile, install as a standalone PWA via Chrome **Add to Home Screen → Install**.
+2. Configure your SMB NAS or local folders via **SMB & Storage (`🔌`)** or **Toolbox → Multi-Library Management**.
+3. Pair mobile browsers / the native Android App via **Toolbox → Pairing & Auth (`🔐`)** QR code.
 
 ---
 
@@ -99,17 +86,30 @@ python tests/test_v11_crud_and_perf.py
 ```text
 hikawa-mediahub/
 ├── src/
-│   ├── config_manager.py        # Portable JSON & env configuration loader
+│   ├── config_manager.py        # Portable JSON, multi-library & Smart Scraper configuration
 │   ├── smb_manager.py           # SMB drive detection, LAN 445 scanner & net use mounter
 │   ├── perf_engine.py           # Persistent SQLite pool, FTS5 trigram, FolderTreeIndex, GZip/ETag LRU
 │   ├── fs_manager.py            # Security-hardened Folder View CRUD, Safe Trash & 1-click Undo
-│   ├── media_tag_engine.py      # Multi-threaded os.scandir() XMP tagger & thumbnailer
-│   └── mediahub_server.py       # FastAPI server & 120Hz responsive PWA frontend
+│   ├── media_tag_engine.py      # Multi-threaded os.scandir() XMP tagger (xmp:Rating + xmp:Label) & thumbnailer
+│   ├── stack_manager.py         # Smart Stacking 2.0 (RAW+JPG pairs, burst roll-ups, auto-promote, manual stacks, checkpoints)
+│   ├── smart_scraper.py         # Zero-Perception Smart Scraper (Win32 watcher, SMB mtime radar, NAS sleep guard, move survival)
+│   ├── volume_manager.py        # Multi-volume longest-prefix space triggers & deduped SD card ingest
+│   ├── auth_manager.py          # Device-token auth, QR pairing codes & localhost trust guard
+│   ├── agent_ops.py             # Transactional AI Plan -> Commit -> Undo & contact sheet renderer
+│   ├── mcp_server.py            # Optional stdio MCP server bridging AI agents to MediaHub API
+│   ├── tether_ingest.py         # Wireless camera FTP server + NVMe staging + SSE live stream
+│   ├── image_pipeline.py        # Fast preview JPEG renderer (pyvips / Pillow draft) + 64-bit dHash
+│   ├── mediahub_server.py       # FastAPI server hosting all REST & SSE APIs
+│   └── web/index.html           # 120Hz responsive workstation frontend (Hina × Pastel*Palettes + 4 studio themes)
+├── android/                     # Native Kotlin Android App embedding EasyTier P2P (v1.2.6)
 ├── tests/
-│   └── test_v11_crud_and_perf.py # E2E Folder CRUD security tests & 100k-asset v1.0 vs v1.1 benchmark
+│   ├── test_smart_stack_and_scraper.py  # Smart Stacking 2.0, Coloring, Checkpoints & Smart Scraper suite
+│   ├── test_v12_foundation.py           # Auth, Multi-Volume, SD Ingest, MCP, Tether FTP & Multi-Library suite
+│   └── test_v11_crud_and_perf.py        # Folder CRUD security tests & 100k-asset benchmark
 ├── scripts/
 │   ├── start_hikawa_mediahub.bat
-│   └── run_indexer.bat
+│   ├── run_indexer.bat
+│   └── run_mcp_server.bat
 ├── tools/
 │   ├── compress_for_send.ps1    # RTX NVENC fast H.264 transcoding helper
 │   └── compress_for_send.bat

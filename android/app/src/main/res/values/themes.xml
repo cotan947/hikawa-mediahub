@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.HikawaMediaHub" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#32C5B5</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#EE5F9B</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+</resources>

@@ -607,19 +607,28 @@ def classify_file(path: Path, meta: Dict[str, Any]) -> Tuple[Set[str], str]:
 
 
 def read_existing_xmp_tags(xmp_path: Path) -> Set[str]:
-    """Read existing hierarchical tags from an XMP sidecar so user manual tags are preserved."""
+    """Read existing hierarchical and digiKam tags from an XMP sidecar so user manual tags are preserved."""
     tags: Set[str] = set()
     if not xmp_path.exists():
         return tags
     try:
         tree = ET.parse(xmp_path)
         root = tree.getroot()
-        for elem in root.iter():
-            tag_local = elem.tag.split("}")[-1]
-            if tag_local == "li" and elem.text and elem.text.strip():
-                t = elem.text.strip().replace("|", "/")
-                if "/" in t:
-                    tags.add(t)
+        for parent in root.iter():
+            parent_local = parent.tag.split("}")[-1]
+            is_tags_container = parent_local in ("TagsList", "hierarchicalSubject")
+            if is_tags_container:
+                for elem in parent.iter():
+                    if elem.tag.split("}")[-1] == "li" and elem.text and elem.text.strip():
+                        t = elem.text.strip().replace("|", "/").strip("/")
+                        if t:
+                            tags.add(t)
+        if not tags:
+            for elem in root.iter():
+                if elem.tag.split("}")[-1] == "li" and elem.text and elem.text.strip():
+                    t = elem.text.strip().replace("|", "/").strip("/")
+                    if "/" in t:
+                        tags.add(t)
     except Exception:
         pass
     return tags
@@ -630,10 +639,11 @@ def write_xmp_sidecar(
     tags: Set[str],
     calibrated_dt: Optional[datetime] = None,
     rating: Optional[int] = None,
+    color_label: Optional[str] = None,
 ) -> None:
     """
     Write standard digiKam / XnView MP / Lightroom compatible XMP sidecar file.
-    Writes lr:hierarchicalSubject, digiKam:TagsList, and dc:subject.
+    Writes lr:hierarchicalSubject, digiKam:TagsList, dc:subject, xmp:Rating, and xmp:Label.
     """
     sorted_tags = sorted(tags)
     flat_leaves = sorted({t.split("/")[-1] for t in sorted_tags if t})
@@ -652,6 +662,9 @@ def write_xmp_sidecar(
         dt_attrs = f'\n      xmp:CreateDate="{iso_dt}"\n      exif:DateTimeOriginal="{iso_dt}"'
 
     rating_attr = f'\n      xmp:Rating="{rating}"' if rating is not None else ""
+    _label_map = {"red": "Red", "yellow": "Yellow", "green": "Green", "blue": "Blue", "purple": "Purple"}
+    clean_lbl = _label_map.get((color_label or "").strip().lower(), "")
+    label_attr = f'\n      xmp:Label="{clean_lbl}"' if clean_lbl else ""
 
     dc_items = "\n".join(f"          <rdf:li>{xml_esc(leaf)}</rdf:li>" for leaf in flat_leaves)
     lr_items = "\n".join(f"          <rdf:li>{xml_esc(t.replace('/', '|'))}</rdf:li>" for t in sorted_tags)
@@ -665,7 +678,7 @@ def write_xmp_sidecar(
       xmlns:lr="http://ns.adobe.com/lightroom/1.0/"
       xmlns:digiKam="http://www.digikam.org/ns/1.0/"
       xmlns:xmp="http://ns.adobe.com/xap/1.0/"
-      xmlns:exif="http://ns.adobe.com/exif/1.0/"{dt_attrs}{rating_attr}>
+      xmlns:exif="http://ns.adobe.com/exif/1.0/"{dt_attrs}{rating_attr}{label_attr}>
       <dc:subject>
         <rdf:Bag>
 {dc_items}
@@ -823,17 +836,27 @@ def upsert_asset(
     thumb_name: Optional[str],
 ) -> None:
     sorted_tags = sorted(tags)
+    inferred_rating = 0
+    for t in sorted_tags:
+        if t.startswith("Rating/") and t.endswith("星"):
+            try:
+                rv = int(t[7:-1])
+                if 1 <= rv <= 5:
+                    inferred_rating = rv
+            except ValueError:
+                pass
     cur = conn.cursor()
     cur.execute(
         """
-        INSERT INTO assets (path, filename, dir_path, ext, primary_kind, size_bytes, mtime, capture_time, time_calibrated, thumb_name, tags_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO assets (path, filename, dir_path, ext, primary_kind, size_bytes, mtime, capture_time, time_calibrated, rating, thumb_name, tags_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(path) DO UPDATE SET
             primary_kind=excluded.primary_kind,
             size_bytes=excluded.size_bytes,
             mtime=excluded.mtime,
             capture_time=excluded.capture_time,
             time_calibrated=excluded.time_calibrated,
+            rating=CASE WHEN assets.rating > 0 THEN assets.rating ELSE excluded.rating END,
             thumb_name=COALESCE(excluded.thumb_name, assets.thumb_name),
             tags_json=excluded.tags_json
         """,
@@ -847,6 +870,7 @@ def upsert_asset(
             mtime,
             capture_dt.strftime("%Y-%m-%d %H:%M:%S"),
             1 if time_calibrated else 0,
+            inferred_rating,
             thumb_name,
             json.dumps(sorted_tags, ensure_ascii=False),
         ),
